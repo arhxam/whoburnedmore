@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { cursorEventTool, type DailyUsageEntry } from "./shared.js";
 import { plausibleUsageDate } from "./native/usage-date.js";
 import { estimateCostUSD } from "./pricing.js";
+import { sanitizeMachineLabel } from "./wire-sanitize.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -322,5 +323,9 @@ export async function collectCursorViaTokscale(
   const res = await runTokscaleGraph({ ...opts, clientMap: { cursor: "cursor" } });
   // Grok Bot usage rides in Cursor's events under `grok-bot-*` / `sand-*`
   // model ids; label it the same way the dashboard path does.
-  return res.entries.map((e) => ({ ...e, tool: cursorEventTool(e.model) }));
+  // Same rule as mapCursorEvents, including its wire-safe model guard.
+  return res.entries.map((e) => ({
+    ...e,
+    tool: sanitizeMachineLabel(e.model, "model", 128) === e.model ? cursorEventTool(e.model) : "cursor",
+  }));
 }

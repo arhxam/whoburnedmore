@@ -5,6 +5,7 @@ import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { cursorEventTool, type BlockEntry, type DailyUsageEntry } from "./shared.js";
 import { readJsonResponseCapped } from "./http-bounds.js";
+import { sanitizeMachineLabel } from "./wire-sanitize.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { collectCursorViaTokscale } from "./tokscale.js";
 
@@ -157,7 +158,10 @@ export function mapCursorEvents(events: CursorEvent[]): {
       byDay.get(key) ??
       ({
         date,
-        tool: cursorEventTool(model),
+        // Only a model id that crosses the wire unchanged may move: one the
+        // sanitizer hashes would reach the API as `model-<hash>`, which it can
+        // no longer map, so 0.9.32 and older CLIs would file it differently.
+        tool: sanitizeMachineLabel(model, "model", 128) === model ? cursorEventTool(model) : "cursor",
         model,
         inputTokens: 0,
         outputTokens: 0,

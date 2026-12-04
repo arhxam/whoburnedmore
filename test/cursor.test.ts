@@ -58,11 +58,15 @@ describe("mapCursorEvents", () => {
       // second key next to rows older CLIs already stored under cursor).
       { timestamp: "1781012410605", model: "grok-4.7", product: "grok-bot",
         tokenUsage: { inputTokens: 5 } },
+      // A model id the wire sanitizer would hash stays on cursor, matching what
+      // the API (which only sees the hash) does for older CLIs.
+      { timestamp: "1781012410606", model: "grok-bot (beta)", tokenUsage: { inputTokens: 2 } },
     ]);
     const byKey = Object.fromEntries(entries.map((e) => [`${e.tool}|${e.model}`, e]));
     expect(Object.keys(byKey).sort()).toEqual([
       "cursor|claude-opus-4-8-thinking-high",
       "cursor|grok-4.7",
+      "cursor|grok-bot (beta)",
       "grokbot|grok-bot-cua",
       "grokbot|grok-bot-default",
       "grokbot|sand-default",
