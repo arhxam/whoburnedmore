@@ -3,8 +3,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
-import type { BlockEntry, DailyUsageEntry } from "./shared.js";
-import { GROKBOT_MODEL_FALLBACK, GROKBOT_TOOL } from "./grokbot.js";
+import { cursorEventTool, type BlockEntry, type DailyUsageEntry } from "./shared.js";
 import { readJsonResponseCapped } from "./http-bounds.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { collectCursorViaTokscale } from "./tokscale.js";
@@ -103,11 +102,9 @@ interface CursorEvent {
   timestamp?: string;
   model?: string;
   /**
-   * Documented on Cursor's team and organization usage-event APIs as
-   * `grok-bot` or `cursor`. Events before 2026-07-19 have no stored product
-   * and are reported as Cursor, including historical Grok Bot usage. The
-   * personal dashboard endpoint returns the same event objects; this field
-   * is only honored when it is present.
+   * `grok-bot` or `cursor` on Cursor's usage-event APIs (absent before
+   * 2026-07-19). Deliberately NOT the split key: the model id is, because
+   * stored rows and older CLIs already carry it. See cursorEventTool.
    */
   product?: string;
   tokenUsage?: {
@@ -119,20 +116,16 @@ interface CursorEvent {
   };
 }
 
-/** Grok Bot spend is tagged `product: "grok-bot"` on the usage-event APIs. */
-function toolForCursorEvent(event: CursorEvent): string {
-  return event.product === "grok-bot" ? GROKBOT_TOOL : "cursor";
-}
-
 function num(n: unknown): number {
   const v = Math.round(Number(n));
   return Number.isFinite(v) && v > 0 ? v : 0;
 }
 
 /**
- * Fold Cursor usage events into daily (date × model) entries. Events tagged
- * `product: "grok-bot"` use tool "grokbot"; every other event stays "cursor".
- * Also builds hour-of-day blocks for the peak-hours view. Pure + tested.
+ * Fold Cursor usage events into daily (date × model) entries, plus hour-of-day
+ * blocks for the peak-hours view. Grok Bot is metered on the Cursor account
+ * under its own model ids (`grok-bot-*`, `sand-*`); those rows are tagged tool
+ * "grokbot", everything else "cursor". Pure + tested.
  */
 export function mapCursorEvents(events: CursorEvent[]): {
   entries: DailyUsageEntry[];
@@ -150,8 +143,7 @@ export function mapCursorEvents(events: CursorEvent[]): {
     // east of UTC, splitting the same physical day across two board days.
     const date = localUsageDate(ms);
     if (!date) continue;
-    const tool = toolForCursorEvent(e);
-    const model = e.model || (tool === GROKBOT_TOOL ? GROKBOT_MODEL_FALLBACK : "cursor");
+    const model = e.model || "cursor";
     const input = num(tu.inputTokens);
     const output = num(tu.outputTokens);
     const cacheWrite = num(tu.cacheWriteTokens);
@@ -160,12 +152,12 @@ export function mapCursorEvents(events: CursorEvent[]): {
     const total = input + output + cacheWrite + cacheRead;
     if (total === 0 && cost === 0) continue;
 
-    const key = `${date}|${tool}|${model}`;
+    const key = `${date}|${model}`;
     const day =
       byDay.get(key) ??
       ({
         date,
-        tool,
+        tool: cursorEventTool(model),
         model,
         inputTokens: 0,
         outputTokens: 0,

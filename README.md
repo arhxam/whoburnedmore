@@ -43,18 +43,16 @@ Usage is read only from logs and databases the agents keep **on this machine**.
 | Gemini CLI, GitHub Copilot CLI, OpenCode, Droid, Goose, Kimi, Qwen, Kilo, OpenClaw, Hermes, pi, Codebuff | [ccusage](https://github.com/ccusage/ccusage) |
 | Amp (local threads and cloud Orbs) | Your local Amp sign-in, used to run `amp usage --details` for your own per-day, per-model usage (finished days are cached locally, so a sync makes at most 8 of Amp's 60 hourly usage lookups; `--local` runs read only the cache). Older installs' `~/.local/share/amp/threads` via ccusage. Set `WHOBURNEDMORE_AMP=0` to turn it off |
 | Google Antigravity (desktop, CLI, IDE), Grok Build CLI, ZCode | ccusage |
-| Grok Bot (desktop app and the Linux box) | Native reader. The desktop transcript mirror (`~/Library/Application Support/Grok Bot/sand-client-persistence` on macOS, `%APPDATA%\Grok Bot\sand-client-persistence` on Windows, `~/.config/Grok Bot/sand-client-persistence` elsewhere) and the box store (`/home/box/sand-data`, alias `/home/box/agent-data`, or `SAND_DATA_ROOT`) do **not** currently record per-request tokens. The reader counts a row only when a record has explicit token fields, or when Cursor's usage events include `product: "grok-bot"`. Override the directory with `WHOBURNEDMORE_GROKBOT_DIR`. Set `WHOBURNEDMORE_GROKBOT=0` to turn the local reader off. This is not Grok Build (`grok`) |
 | Zed Agent, Kiro, Crush, Augment Code, Junie, Qoder, Mux, Mistral Vibe, CodeBuddy, WorkBuddy, Command Code, MiMo Code, Jcode, OpenCodeReview, Gajae-Code, Kimchi, Reasonix, Prime Agent, Freebuff, Fx, oh-my-pi, Senpi, Muse, Aside, Proma, bb | [tokscale](https://github.com/junhoyeo/tokscale), run `--offline` and restricted to agents nothing else here reads, so no day is counted twice |
 | Cursor | Your local Cursor sign-in, used to fetch your own usage events from Cursor's dashboard API (the session token goes only to Cursor, never to whoburnedmore) |
+| Grok Bot (desktop app and the Linux box) | Grok Bot is metered on your Cursor account, so it comes from the same Cursor sign-in and usage events, split out by its own model ids (`grok-bot-*`). It is listed as Grok Bot, not Cursor, and is separate from Grok Build (`grok`). Grok Bot's own app data has no token counts, and its weekly allowance percentage is a quota, not usage, so neither is read |
 | Cline, Roo Code | Native reader for VS Code / Cursor extension task logs |
 | Continue | Native reader for `~/.continue` |
 | Devin (CLI, and Desktop's local sessions) | Native reader for `~/.local/share/devin/cli/sessions/*/log.jsonl` (Windows: `%APPDATA%\devin\cli`); older installs' `sessions.db` via tokscale |
 
 **Not supported:** usage that only exists in a provider's cloud — ChatGPT or Claude on the
 web or in apps, cloud agents (including Devin's hosted sessions), and Grok on the web or in X.
-Grok Bot's weekly allowance percentage is also not usage: the CLI never estimates tokens
-from quotas, message text, or activity counts. There is no local record to read, and the
-CLI never estimates usage it can't read. Local
+There is no local record to read, and the CLI never estimates usage it can't read. Local
 model servers (LM Studio, Unsloth) and request proxies are deliberately not counted. Older Antigravity builds that kept only
 encrypted conversation logs can't be counted either.
 

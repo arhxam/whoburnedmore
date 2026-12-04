@@ -44,26 +44,36 @@ describe("mapCursorEvents", () => {
     expect(blocks[0].totalTokens).toBeGreaterThan(0);
   });
 
-  it("attributes product grok-bot to Grok Bot and leaves other events on Cursor", () => {
-    const { entries } = mapCursorEvents([
+  it("files Grok Bot's grok-bot-* / sand-* models under tool grokbot, the rest under cursor", () => {
+    const { entries, blocks } = mapCursorEvents([
       ...events,
-      {
-        timestamp: "1781012410601",
-        model: "grok-4.7",
-        product: "grok-bot",
-        tokenUsage: { inputTokens: 40, outputTokens: 10, totalCents: 25 },
-      },
-      {
-        timestamp: "1781012410601",
-        product: "grok-bot",
-        tokenUsage: { inputTokens: 5, outputTokens: 5, totalCents: 0 },
-      },
+      // Model ids as stored in production (2026-12-04), with and without `product`.
+      { timestamp: "1781012410601", model: "grok-bot-default", product: "grok-bot",
+        tokenUsage: { inputTokens: 40, outputTokens: 10, totalCents: 25 } },
+      { timestamp: "1781012410602", model: "grok-bot-default",
+        tokenUsage: { inputTokens: 60, outputTokens: 0, totalCents: 0 } },
+      { timestamp: "1781012410603", model: "grok-bot-cua", tokenUsage: { inputTokens: 7 } },
+      { timestamp: "1781012410604", model: "sand-default", tokenUsage: { inputTokens: 3 } },
+      // A product tag alone does not move a normal model id (it would create a
+      // second key next to rows older CLIs already stored under cursor).
+      { timestamp: "1781012410605", model: "grok-4.7", product: "grok-bot",
+        tokenUsage: { inputTokens: 5 } },
     ]);
-    const cursorRows = entries.filter((entry) => entry.tool === "cursor");
-    const grokbot = entries.filter((entry) => entry.tool === "grokbot");
-    expect(cursorRows).toHaveLength(1);
-    expect(grokbot.map((entry) => entry.model).sort()).toEqual(["grok-4.7", "grok-bot"]);
-    expect(grokbot.find((entry) => entry.model === "grok-4.7")?.costUSD).toBeCloseTo(0.25, 2);
+    const byKey = Object.fromEntries(entries.map((e) => [`${e.tool}|${e.model}`, e]));
+    expect(Object.keys(byKey).sort()).toEqual([
+      "cursor|claude-opus-4-8-thinking-high",
+      "cursor|grok-4.7",
+      "grokbot|grok-bot-cua",
+      "grokbot|grok-bot-default",
+      "grokbot|sand-default",
+    ]);
+    expect(byKey["grokbot|grok-bot-default"].inputTokens).toBe(100);
+    expect(byKey["grokbot|grok-bot-default"].costUSD).toBeCloseTo(0.25, 4);
+    // Peak-hours blocks still count every event on the account.
+    const blockTokens = blocks.reduce((n, b) => n + b.totalTokens, 0);
+    const entryTokens = entries.reduce(
+      (n, e) => n + e.inputTokens + e.outputTokens + e.cacheCreationTokens + e.cacheReadTokens, 0);
+    expect(blockTokens).toBe(entryTokens);
   });
 
   it("skips events without tokenUsage or timestamp", () => {

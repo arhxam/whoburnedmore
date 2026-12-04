@@ -136,8 +136,8 @@ describe("tokscale client coverage", () => {
   const ourOtherTools = new Set<string>([
     ...SOURCES,
     "cursor",
-    "continue",
     "grokbot",
+    "continue",
     ...VSCODE_AGENTS.map((a) => a.tool),
   ]);
 

@@ -9,7 +9,6 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-import { grokbotDesktopDataDir } from "../../../src/grokbot.js";
 import { resolveClaudeProjectDirs } from "../../../src/native/claude.js";
 import { resolveCodexSessionsDirs } from "../../../src/native/codex.js";
 import { vscodeGlobalStorageRoots } from "../../../src/native/vscode-agents.js";
@@ -34,20 +33,12 @@ import {
   watchIntervals,
 } from "./watch-policy.js";
 
-function grokbotWatchTargets(env: NodeJS.ProcessEnv): string[] {
-  const dir = grokbotDesktopDataDir(env);
-  // One level under userData. watchRoots falls back to the parent only when
-  // that parent exists, so a missing app does not watch Application Support.
-  return dir ? [join(dir, "sand-client-persistence")] : [];
-}
-
 export function watchRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const targets = [
     ...resolveClaudeProjectDirs(env),
     ...resolveCodexSessionsDirs(env),
     ...vscodeGlobalStorageRoots(env),
     join(env.HOME ?? homedir(), ".continue", "dev_data"),
-    ...grokbotWatchTargets(env),
   ];
   // A provider often creates `projects/`, `sessions/`, or `dev_data/` only
   // when its first conversation starts. Watching only those leaf directories

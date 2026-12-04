@@ -1,5 +1,4 @@
-import { toolDisplayName } from "./embeds.js";
-import { entryTotalTokens, type DailyUsageEntry } from "./shared.js";
+import { entryTotalTokens, toolDisplayName, type DailyUsageEntry } from "./shared.js";
 import { join } from "node:path";
 import { formatTokens, formatUSD } from "./output.js";
 import { writePrivateFileAtomic } from "./safe-local-file.js";

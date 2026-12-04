@@ -19,7 +19,6 @@ import { AMP_TOOL, collectAmp } from "./amp.js";
 import { collectAttribution } from "./attribution.js";
 import { collectContinue } from "./continue.js";
 import { collectCursor } from "./cursor.js";
-import { collectGrokbot, GROKBOT_TOOL, mergeGrokbotEntries } from "./grokbot.js";
 import {
   collectClaudeNative,
   resolveClaudeConfigRoots,
@@ -791,10 +790,10 @@ export type ProgressFn = (done: number, total: number, label: string) => void;
 /**
  * Total number of collection stages: the ccusage sources, plus the fixed extra
  * ticking tasks — sessions, blocks, cursor, attribution (4), the native
- * non-ccusage readers cline, roo, continue, devin, grokbot
- * (VSCODE_AGENTS.length + 3), the tokscale pass (1), and modern Amp (1).
+ * non-ccusage readers cline, roo, continue, devin (VSCODE_AGENTS.length + 2),
+ * the tokscale pass (1), and modern Amp CLI/Orbs (1).
  */
-export const COLLECT_STAGES = SOURCES.length + 4 + VSCODE_AGENTS.length + 3 + 1 + 1;
+export const COLLECT_STAGES = SOURCES.length + 4 + VSCODE_AGENTS.length + 2 + 1 + 1;
 
 /**
  * Modern Amp stores both local threads and cloud Orbs server-side (`amp usage`),
@@ -986,15 +985,6 @@ export async function collectAll(
       tick();
       return r;
     });
-  // Grok Bot's local mirror has no token ledger on current builds. The reader
-  // counts explicit token records only, and dashboard events tagged
-  // product=grok-bot are merged in after the Cursor fetch (same response).
-  const grokbotTask = collectGrokbot()
-    .catch(bailed)
-    .then((r) => {
-      tick();
-      return r;
-    });
   // Agents only tokscale can read (Devin, Zed, Kiro, Crush, Augment, Junie, …):
   // one offline `tokscale graph` pass restricted to clients no other reader
   // covers. Best effort — a no-op when tokscale isn't installed for this
@@ -1029,7 +1019,6 @@ export async function collectAll(
     nativeCodex,
     vscodeResults,
     continueResult,
-    grokbotResult,
     devinResult,
     tokscaleExtras,
     ampResult,
@@ -1043,7 +1032,6 @@ export async function collectAll(
     nativeCodexTask,
     Promise.all(vscodeTasks),
     continueTask,
-    grokbotTask,
     devinTask,
     tokscaleTask,
     ampTask,
@@ -1090,14 +1078,12 @@ export async function collectAll(
       toolsFound.push(source);
     }
   }
-  const dashboardGrokbot = cursor.entries.filter((entry) => entry.tool === GROKBOT_TOOL);
-  const cursorEntries = cursor.entries.filter((entry) => entry.tool !== GROKBOT_TOOL);
-  if (cursorEntries.length > 0 || dashboardGrokbot.length > 0) {
+  if (cursor.found) {
+    entries.push(...cursor.entries);
     blocks.push(...cursor.blocks);
-  }
-  if (cursorEntries.length > 0) {
-    entries.push(...cursorEntries);
-    toolsFound.push("cursor");
+    // One Cursor sign-in can carry two products: Cursor itself and Grok Bot
+    // (tool "grokbot", split by model id in mapCursorEvents).
+    for (const tool of new Set(cursor.entries.map((e) => e.tool))) toolsFound.push(tool);
   }
   // Cline / Roo (VS Code globalStorage tasks) and Continue.dev — additive; each
   // no-ops when its agent isn't present.
@@ -1110,14 +1096,6 @@ export async function collectAll(
   if (continueResult.found && continueResult.entries.length > 0) {
     entries.push(...continueResult.entries);
     toolsFound.push("continue");
-  }
-  const grokbotEntries = mergeGrokbotEntries(
-    grokbotResult.timedOut ? [] : grokbotResult.entries,
-    dashboardGrokbot,
-  );
-  if (grokbotEntries.length > 0) {
-    entries.push(...grokbotEntries);
-    toolsFound.push(GROKBOT_TOOL);
   }
   const devin = selectDevinEntries(devinResult, tokscaleExtras.entries);
   if (devin.native.length > 0) {
@@ -1160,7 +1138,6 @@ export async function collectAll(
     nativeCodex,
     ...vscodeResults.map(({ result }) => result),
     continueResult,
-    grokbotResult,
     devinResult,
   );
   const storePath = provenanceStorePath();
