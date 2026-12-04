@@ -197,6 +197,7 @@ public final class SettingsStore: ObservableObject {
         case "copilot", "github copilot", "copilot-chat": return providerCopilot
         case "gemini", "gemini-cli": return providerGemini
         case "cline", "roo", "continue": return providerVscode
+        case "grokbot", "grok": return providerLongtail
         default: return providerLongtail
         }
     }

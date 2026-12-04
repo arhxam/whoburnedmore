@@ -403,7 +403,7 @@ struct ProvidersPane: View {
             Toggle("Copilot", isOn: $settings.providerCopilot)
             Toggle("Gemini", isOn: $settings.providerGemini)
             Toggle("Cline / Roo / Continue", isOn: $settings.providerVscode)
-            Toggle("Long tail (opencode, amp, kimi, …)", isOn: $settings.providerLongtail)
+            Toggle("Long tail (Grok Bot, opencode, amp, kimi, …)", isOn: $settings.providerLongtail)
             Text("Turning a provider off removes its ring and detail rows from the panel. Collection keeps running locally, so re-enabling is instant and history stays complete.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }

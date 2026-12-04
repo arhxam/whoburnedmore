@@ -137,6 +137,7 @@ describe("tokscale client coverage", () => {
     ...SOURCES,
     "cursor",
     "continue",
+    "grokbot",
     ...VSCODE_AGENTS.map((a) => a.tool),
   ]);
 

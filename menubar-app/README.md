@@ -1,7 +1,7 @@
 # whoburnedmore
 
 Native macOS menu bar app showing **live token burn + remaining usage limits**
-across your AI coding tools — Claude Code, Codex, Cursor, Cline, Roo, Continue,
+across your AI coding tools — Claude Code, Codex, Cursor, Grok Bot, Cline, Roo, Continue,
 and the ccusage long tail — with an optional [whoburnedmore](https://whoburnedmore.com)
 leaderboard context. Standalone-first: fully useful signed-out and offline.
 

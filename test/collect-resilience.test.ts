@@ -22,7 +22,8 @@ vi.mock("../src/continue.js", async (importOriginal) => ({
 const { collectAll } = await import("../src/collect.js");
 
 const KEYS = ["HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "WHOBURNEDMORE_CONFIG_DIR",
-  "WHOBURNEDMORE_PRICING_OFFLINE", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] as const;
+  "WHOBURNEDMORE_PRICING_OFFLINE", "WHOBURNEDMORE_GROKBOT_DIR", "WHOBURNEDMORE_GROKBOT",
+  "SAND_DATA_ROOT", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] as const;
 let saved: Record<string, string | undefined> = {};
 let root = "";
 
@@ -36,6 +37,7 @@ beforeEach(async () => {
     HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, ".claude"),
     CODEX_HOME: join(root, ".codex"), WHOBURNEDMORE_CONFIG_DIR: join(root, "cfg"),
     WHOBURNEDMORE_PRICING_OFFLINE: "1", XDG_CONFIG_HOME: join(root, "xdg"), XDG_DATA_HOME: join(root, "xdg"),
+    WHOBURNEDMORE_GROKBOT_DIR: join(root, "no-grokbot"), WHOBURNEDMORE_GROKBOT: "1",
   });
   const ts = new Date(Date.now() - 86_400_000).toISOString();
   await writeFile(join(projects, "s.jsonl"), JSON.stringify({

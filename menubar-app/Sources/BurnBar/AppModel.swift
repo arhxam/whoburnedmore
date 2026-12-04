@@ -217,6 +217,8 @@ final class AppModel: ObservableObject {
         case "cline": return "Cline"
         case "roo": return "Roo"
         case "continue": return "Continue"
+        case "grok": return "Grok Build"
+        case "grokbot": return "Grok Bot"
         default: return id
         }
     }

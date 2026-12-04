@@ -52,6 +52,7 @@ struct OnboardingView: View {
             ("Cline/Roo", has("Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev")
                 || has("Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline")),
             ("Continue", has(".continue")),
+            ("Grok Bot", has("Library/Application Support/Grok Bot")),
         ]
     }
 

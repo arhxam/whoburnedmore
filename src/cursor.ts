@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import type { BlockEntry, DailyUsageEntry } from "./shared.js";
+import { GROKBOT_MODEL_FALLBACK, GROKBOT_TOOL } from "./grokbot.js";
 import { readJsonResponseCapped } from "./http-bounds.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { collectCursorViaTokscale } from "./tokscale.js";
@@ -101,6 +102,14 @@ export function cursorCookie(token: string): string | null {
 interface CursorEvent {
   timestamp?: string;
   model?: string;
+  /**
+   * Documented on Cursor's team and organization usage-event APIs as
+   * `grok-bot` or `cursor`. Events before 2026-07-19 have no stored product
+   * and are reported as Cursor, including historical Grok Bot usage. The
+   * personal dashboard endpoint returns the same event objects; this field
+   * is only honored when it is present.
+   */
+  product?: string;
   tokenUsage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -110,14 +119,20 @@ interface CursorEvent {
   };
 }
 
+/** Grok Bot spend is tagged `product: "grok-bot"` on the usage-event APIs. */
+function toolForCursorEvent(event: CursorEvent): string {
+  return event.product === "grok-bot" ? GROKBOT_TOOL : "cursor";
+}
+
 function num(n: unknown): number {
   const v = Math.round(Number(n));
   return Number.isFinite(v) && v > 0 ? v : 0;
 }
 
 /**
- * Fold Cursor usage events into daily (date × model) entries tagged tool
- * "cursor", plus hour-of-day blocks for the peak-hours view. Pure + tested.
+ * Fold Cursor usage events into daily (date × model) entries. Events tagged
+ * `product: "grok-bot"` use tool "grokbot"; every other event stays "cursor".
+ * Also builds hour-of-day blocks for the peak-hours view. Pure + tested.
  */
 export function mapCursorEvents(events: CursorEvent[]): {
   entries: DailyUsageEntry[];
@@ -135,7 +150,8 @@ export function mapCursorEvents(events: CursorEvent[]): {
     // east of UTC, splitting the same physical day across two board days.
     const date = localUsageDate(ms);
     if (!date) continue;
-    const model = e.model || "cursor";
+    const tool = toolForCursorEvent(e);
+    const model = e.model || (tool === GROKBOT_TOOL ? GROKBOT_MODEL_FALLBACK : "cursor");
     const input = num(tu.inputTokens);
     const output = num(tu.outputTokens);
     const cacheWrite = num(tu.cacheWriteTokens);
@@ -144,12 +160,12 @@ export function mapCursorEvents(events: CursorEvent[]): {
     const total = input + output + cacheWrite + cacheRead;
     if (total === 0 && cost === 0) continue;
 
-    const key = `${date}|${model}`;
+    const key = `${date}|${tool}|${model}`;
     const day =
       byDay.get(key) ??
       ({
         date,
-        tool: "cursor",
+        tool,
         model,
         inputTokens: 0,
         outputTokens: 0,

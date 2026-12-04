@@ -44,6 +44,28 @@ describe("mapCursorEvents", () => {
     expect(blocks[0].totalTokens).toBeGreaterThan(0);
   });
 
+  it("attributes product grok-bot to Grok Bot and leaves other events on Cursor", () => {
+    const { entries } = mapCursorEvents([
+      ...events,
+      {
+        timestamp: "1781012410601",
+        model: "grok-4.7",
+        product: "grok-bot",
+        tokenUsage: { inputTokens: 40, outputTokens: 10, totalCents: 25 },
+      },
+      {
+        timestamp: "1781012410601",
+        product: "grok-bot",
+        tokenUsage: { inputTokens: 5, outputTokens: 5, totalCents: 0 },
+      },
+    ]);
+    const cursorRows = entries.filter((entry) => entry.tool === "cursor");
+    const grokbot = entries.filter((entry) => entry.tool === "grokbot");
+    expect(cursorRows).toHaveLength(1);
+    expect(grokbot.map((entry) => entry.model).sort()).toEqual(["grok-4.7", "grok-bot"]);
+    expect(grokbot.find((entry) => entry.model === "grok-4.7")?.costUSD).toBeCloseTo(0.25, 2);
+  });
+
   it("skips events without tokenUsage or timestamp", () => {
     expect(mapCursorEvents([{ model: "x" }]).entries).toEqual([]);
     expect(mapCursorEvents([{ tokenUsage: { inputTokens: 5 } }]).entries).toEqual([]);

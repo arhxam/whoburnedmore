@@ -32,6 +32,7 @@ import {
 import { readdirSync } from "node:fs";
 
 import { collectContinue } from "../../../src/continue.js";
+import { collectGrokbot, GROKBOT_TOOL, mergeGrokbotEntries } from "../../../src/grokbot.js";
 import { resolveClaudeProjectDirs } from "../../../src/native/claude.js";
 import { collectCursor } from "../../../src/cursor.js";
 import {
@@ -115,10 +116,11 @@ export async function collectNativeTier(
   await pricing.pending;
   const cache = (name: string) => join(cacheDir, `native-cache-${name}.json`);
 
-  const [claude, fastCodex, cont, ...vscode] = await Promise.all([
+  const [claude, fastCodex, cont, grokbot, ...vscode] = await Promise.all([
     collectFastClaude(env, cache("claude")).catch(() => EMPTY_NATIVE),
     collectFastCodex(env),
     collectContinue({ env, cachePath: cache("continue") }).catch(() => EMPTY_NATIVE),
+    collectGrokbot({ env }).catch(() => EMPTY_NATIVE),
     ...VSCODE_AGENTS.map((a) =>
       collectVscodeAgent({ tool: a.tool, extIds: a.extIds, env, cachePath: cache(`vscode-${a.tool}`) }).catch(
         () => EMPTY_NATIVE,
@@ -131,6 +133,7 @@ export async function collectNativeTier(
   if (claude.found) toolsFound.push("claude");
   if (codex.found) toolsFound.push("codex");
   if (cont.found) toolsFound.push("continue");
+  if (grokbot.entries.length > 0) toolsFound.push(GROKBOT_TOOL);
   vscode.forEach((r, i) => {
     if (r.found) toolsFound.push(VSCODE_AGENTS[i].tool);
   });
@@ -139,9 +142,9 @@ export async function collectNativeTier(
     claude,
     codex,
     codexReplayAware,
-    others: [...cont.entries, ...vscode.flatMap((r) => r.entries)],
+    others: [...cont.entries, ...grokbot.entries, ...vscode.flatMap((r) => r.entries)],
     toolsFound,
-    partial: [claude, codex, cont, ...vscode].some((r) => r.timedOut === true),
+    partial: [claude, codex, cont, grokbot, ...vscode].some((r) => r.timedOut === true),
   };
 }
 
@@ -361,7 +364,8 @@ export async function collectSlowTier(
   }
 
   const cursor = await cursorTask;
-  if (cursor.found) toolsFound.push("cursor");
+  if (cursor.entries.some((entry) => entry.tool !== GROKBOT_TOOL)) toolsFound.push("cursor");
+  if (cursor.entries.some((entry) => entry.tool === GROKBOT_TOOL)) toolsFound.push(GROKBOT_TOOL);
   toolsFound = [...new Set(toolsFound)];
   return { bySource, succeededSources, cursor: cursor.entries, sessions, toolsFound };
 }
@@ -373,7 +377,13 @@ export function mergeTiers(
   options: { preferSlowCodex?: boolean } = {},
 ): DailyUsageEntry[] {
   const nativePick = { claude: native.claude, codex: native.codex };
-  const merged: DailyUsageEntry[] = [...native.others];
+  const dashboardGrokbot = (slow?.cursor ?? []).filter((entry) => entry.tool === GROKBOT_TOOL);
+  const cursorOnly = (slow?.cursor ?? []).filter((entry) => entry.tool !== GROKBOT_TOOL);
+  const localGrokbot = native.others.filter((entry) => entry.tool === GROKBOT_TOOL);
+  const merged: DailyUsageEntry[] = [
+    ...native.others.filter((entry) => entry.tool !== GROKBOT_TOOL),
+    ...mergeGrokbotEntries(localGrokbot, dashboardGrokbot),
+  ];
   const sources = new Set<string>([...(slow?.bySource.keys() ?? []), "claude", "codex"]);
   for (const source of sources) {
     // An explicit slow collection is newer than the throttled fast cache. Its
@@ -393,7 +403,7 @@ export function mergeTiers(
     }
     merged.push(...selectSourceEntries(source, slow?.bySource.get(source) ?? [], nativePick));
   }
-  merged.push(...(slow?.cursor ?? []));
+  merged.push(...cursorOnly);
   return dedupeDaily(merged);
 }
 

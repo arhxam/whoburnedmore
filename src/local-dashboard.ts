@@ -1,3 +1,4 @@
+import { toolDisplayName } from "./embeds.js";
 import { entryTotalTokens, type DailyUsageEntry } from "./shared.js";
 import { join } from "node:path";
 import { formatTokens, formatUSD } from "./output.js";
@@ -120,7 +121,7 @@ export function renderDashboardHtml(
     .sort((a, b) => b[1].tokens - a[1].tokens)
     .map(
       ([tool, a]) =>
-        `<tr><td>${esc(tool)}</td><td class="num">${esc(formatTokens(a.tokens))}</td><td class="num">${esc(formatUSD(a.cost))}</td></tr>`,
+        `<tr><td>${esc(toolDisplayName(tool))}</td><td class="num">${esc(formatTokens(a.tokens))}</td><td class="num">${esc(formatUSD(a.cost))}</td></tr>`,
     )
     .join("");
 

@@ -92,6 +92,7 @@ export const TOKSCALE_EXCLUDED_CLIENTS: Readonly<Record<string, string>> = {
   antigravity: "ccusage",
   "antigravity-cli": "ccusage (antigravity)",
   "antigravity-extension": "ccusage (antigravity) — same conversations dir",
+  // Grok Build CLI. Grok Bot (`grokbot`) is not a tokscale client; see grokbot.ts.
   grok: "ccusage",
   zcode: "ccusage",
   // DeepSeek Harness: ccusage reads it from 20.1 (not yet past our 7-day
