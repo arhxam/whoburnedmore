@@ -1081,7 +1081,9 @@ export async function collectAll(
   if (cursor.found) {
     entries.push(...cursor.entries);
     blocks.push(...cursor.blocks);
-    toolsFound.push("cursor");
+    // One Cursor sign-in can carry two products: Cursor itself and Grok Bot
+    // (tool "grokbot", split by model id in mapCursorEvents).
+    for (const tool of new Set(cursor.entries.map((e) => e.tool))) toolsFound.push(tool);
   }
   // Cline / Roo (VS Code globalStorage tasks) and Continue.dev — additive; each
   // no-ops when its agent isn't present.

@@ -1,6 +1,6 @@
 {
   "name": "whoburnedmore",
-  "version": "0.9.31",
+  "version": "0.9.32",
   "description": "Find out who burned more — submit your AI coding-agent token usage to the public leaderboard at whoburnedmore.com",
   "type": "module",
   "bin": {
@@ -52,6 +52,7 @@
     "gemini-cli",
     "copilot",
     "cursor",
+    "grok-bot",
     "cline",
     "roo",
     "continue",

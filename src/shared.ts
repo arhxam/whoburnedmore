@@ -37,6 +37,31 @@ export const ConnectorProvider = z.enum([
 ]);
 export type ConnectorProvider = z.infer<typeof ConnectorProvider>;
 
+/**
+ * Grok Bot (SpaceXAI + Cursor's always-on agent) is metered on the Cursor
+ * account, so its usage arrives in the same usage events as Cursor's, under its
+ * own model ids: `grok-bot-default`, `grok-bot-automation`, `grok-bot-cua`,
+ * `grok-bot-knowledge-work`, `grok-bot-meeting-*`, and early `sand-default`
+ * (verified on stored production rows, 2026-12-04). It is its own tool,
+ * `grokbot`, distinct from Grok Build (`grok`, the xAI coding CLI).
+ *
+ * The MODEL id is the split key, not the events' `product` field. The model is
+ * what every stored row and every old CLI already carries, so the CLI, the
+ * Cursor connector and the API all agree on one (date, tool, model) key and no
+ * day is ever stored under both tools.
+ */
+export const GROKBOT_TOOL = "grokbot";
+
+/** True for a Cursor-metered model id that belongs to Grok Bot. */
+export function isGrokbotModel(model: string): boolean {
+  return /^(grok-bot|sand-)/i.test(model.trim());
+}
+
+/** Tool id for one Cursor usage event (or a row aggregated from them). */
+export function cursorEventTool(model: string): "cursor" | typeof GROKBOT_TOOL {
+  return isGrokbotModel(model) ? GROKBOT_TOOL : "cursor";
+}
+
 /** Where a usage entry came from. "cli" is the local-log default. */
 export const UsageOrigin = z.enum([
   "cli",

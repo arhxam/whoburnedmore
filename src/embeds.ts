@@ -421,16 +421,7 @@ export function renderUsageCard(
       const peak = Math.max(1, ...groups.map((d) => d.tokens));
       groups.forEach((d, i) => {
         const y = 162 + i * (groups.length <= 2 ? 44 : 30);
-        const tool =
-          d.tool === "claude-code" || d.tool === "claude"
-            ? "Claude Code"
-            : d.tool === "codex"
-              ? "Codex"
-              : d.tool === "gemini"
-                ? "Gemini CLI"
-                : d.tool.replace(/(^|[-_])(\w)/g, (_m, sep: string, c: string) =>
-                    `${sep ? " " : ""}${c.toUpperCase()}`,
-                  );
+        const tool = toolDisplayName(d.tool);
         body +=
           text(26, y + 3, tool.slice(0, 19), 11, fg) +
           rect(157, y - 8, 250, 12, panel, 3) +
@@ -527,6 +518,27 @@ export function renderUsageCard(
       );
   }
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" fill="none" role="img" aria-label="${xml(`${handle}: ${headline}; ${periodLabel(options.period)}; ${status}`)}"><title>${xml(`${handle} · ${headline}`)}</title><g font-family="Arial, Helvetica, sans-serif">${body}</g><rect x=".5" y=".5" width="${w - 1}" height="${h - 1}" rx="${style === "badge" ? 6 : 16}" stroke="${line}"/></svg>`;
+}
+
+/** Short label for a tool id on the share card and the local dashboard. */
+export function toolDisplayName(tool: string): string {
+  switch (tool) {
+    case "claude":
+    case "claude-code":
+      return "Claude Code";
+    case "codex":
+      return "Codex";
+    case "gemini":
+      return "Gemini CLI";
+    case "grok":
+      return "Grok Build";
+    case "grokbot":
+      return "Grok Bot";
+    default:
+      return tool.replace(/(^|[-_])(\w)/g, (_m, sep: string, c: string) =>
+        `${sep ? " " : ""}${c.toUpperCase()}`,
+      );
+  }
 }
 
 export function embedMarkdown(

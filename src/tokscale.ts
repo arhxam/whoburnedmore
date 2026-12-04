@@ -2,9 +2,10 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import type { DailyUsageEntry } from "./shared.js";
+import { cursorEventTool, type DailyUsageEntry } from "./shared.js";
 import { plausibleUsageDate } from "./native/usage-date.js";
 import { estimateCostUSD } from "./pricing.js";
+import { sanitizeMachineLabel } from "./wire-sanitize.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -92,6 +93,8 @@ export const TOKSCALE_EXCLUDED_CLIENTS: Readonly<Record<string, string>> = {
   antigravity: "ccusage",
   "antigravity-cli": "ccusage (antigravity)",
   "antigravity-extension": "ccusage (antigravity) — same conversations dir",
+  // Grok Build CLI. Grok Bot (`grokbot`) is not a tokscale client: it is
+  // metered on the Cursor account and split from Cursor's events by model id.
   grok: "ccusage",
   zcode: "ccusage",
   // DeepSeek Harness: ccusage reads it from 20.1 (not yet past our 7-day
@@ -318,5 +321,11 @@ export async function collectCursorViaTokscale(
   opts: Omit<RunTokscaleGraphOpts, "clientMap"> = {},
 ): Promise<DailyUsageEntry[]> {
   const res = await runTokscaleGraph({ ...opts, clientMap: { cursor: "cursor" } });
-  return res.entries;
+  // Grok Bot usage rides in Cursor's events under `grok-bot-*` / `sand-*`
+  // model ids; label it the same way the dashboard path does.
+  // Same rule as mapCursorEvents, including its wire-safe model guard.
+  return res.entries.map((e) => ({
+    ...e,
+    tool: sanitizeMachineLabel(e.model, "model", 128) === e.model ? cursorEventTool(e.model) : "cursor",
+  }));
 }

@@ -3,8 +3,9 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
-import type { BlockEntry, DailyUsageEntry } from "./shared.js";
+import { cursorEventTool, type BlockEntry, type DailyUsageEntry } from "./shared.js";
 import { readJsonResponseCapped } from "./http-bounds.js";
+import { sanitizeMachineLabel } from "./wire-sanitize.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { collectCursorViaTokscale } from "./tokscale.js";
 
@@ -101,6 +102,12 @@ export function cursorCookie(token: string): string | null {
 interface CursorEvent {
   timestamp?: string;
   model?: string;
+  /**
+   * `grok-bot` or `cursor` on Cursor's usage-event APIs (absent before
+   * 2026-07-19). Deliberately NOT the split key: the model id is, because
+   * stored rows and older CLIs already carry it. See cursorEventTool.
+   */
+  product?: string;
   tokenUsage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -116,8 +123,10 @@ function num(n: unknown): number {
 }
 
 /**
- * Fold Cursor usage events into daily (date × model) entries tagged tool
- * "cursor", plus hour-of-day blocks for the peak-hours view. Pure + tested.
+ * Fold Cursor usage events into daily (date × model) entries, plus hour-of-day
+ * blocks for the peak-hours view. Grok Bot is metered on the Cursor account
+ * under its own model ids (`grok-bot-*`, `sand-*`); those rows are tagged tool
+ * "grokbot", everything else "cursor". Pure + tested.
  */
 export function mapCursorEvents(events: CursorEvent[]): {
   entries: DailyUsageEntry[];
@@ -149,7 +158,10 @@ export function mapCursorEvents(events: CursorEvent[]): {
       byDay.get(key) ??
       ({
         date,
-        tool: "cursor",
+        // Only a model id that crosses the wire unchanged may move: one the
+        // sanitizer hashes would reach the API as `model-<hash>`, which it can
+        // no longer map, so 0.9.32 and older CLIs would file it differently.
+        tool: sanitizeMachineLabel(model, "model", 128) === model ? cursorEventTool(model) : "cursor",
         model,
         inputTokens: 0,
         outputTokens: 0,

@@ -45,6 +45,7 @@ Usage is read only from logs and databases the agents keep **on this machine**.
 | Google Antigravity (desktop, CLI, IDE), Grok Build CLI, ZCode | ccusage |
 | Zed Agent, Kiro, Crush, Augment Code, Junie, Qoder, Mux, Mistral Vibe, CodeBuddy, WorkBuddy, Command Code, MiMo Code, Jcode, OpenCodeReview, Gajae-Code, Kimchi, Reasonix, Prime Agent, Freebuff, Fx, oh-my-pi, Senpi, Muse, Aside, Proma, bb | [tokscale](https://github.com/junhoyeo/tokscale), run `--offline` and restricted to agents nothing else here reads, so no day is counted twice |
 | Cursor | Your local Cursor sign-in, used to fetch your own usage events from Cursor's dashboard API (the session token goes only to Cursor, never to whoburnedmore) |
+| Grok Bot (desktop app and the Linux box) | Grok Bot is metered on your Cursor account, so it comes from the same Cursor sign-in and usage events, split out by its own model ids (`grok-bot-*`). It is listed as Grok Bot, not Cursor, and is separate from Grok Build (`grok`). Grok Bot's own app data has no token counts, and its weekly allowance percentage is a quota, not usage, so neither is read |
 | Cline, Roo Code | Native reader for VS Code / Cursor extension task logs |
 | Continue | Native reader for `~/.continue` |
 | Devin (CLI, and Desktop's local sessions) | Native reader for `~/.local/share/devin/cli/sessions/*/log.jsonl` (Windows: `%APPDATA%\devin\cli`); older installs' `sessions.db` via tokscale |
