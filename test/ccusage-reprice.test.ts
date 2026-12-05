@@ -39,12 +39,27 @@ describe("ccusage cost re-pricing", () => {
     expect(repriceCcusageCost("opencode", NEW_CODEX_MODEL, tokens, 0.42)).toBe(0.42);
   });
 
-  it("fills a $0 Claude cost but keeps a $0 recorded by a billing-record source", () => {
+  it("fills a $0 cost from any source, except for models that name themselves free", () => {
     setLivePricing(LIVE);
     const tokens = { inputTokens: 1_000_000, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
     expect(repriceCcusageCost("claude", NEW_CODEX_MODEL, tokens, 0)).toBeCloseTo(10, 6);
-    // OpenCode records the provider's actual charge: $0 can be a free model.
-    expect(repriceCcusageCost("opencode", NEW_CODEX_MODEL, tokens, 0)).toBe(0);
+    // Hermes / OpenCode on a ChatGPT subscription record the run as "included" = $0.
+    expect(repriceCcusageCost("hermes", NEW_CODEX_MODEL, tokens, 0)).toBeCloseTo(10, 6);
+    expect(repriceCcusageCost("opencode", NEW_CODEX_MODEL, tokens, 0)).toBeCloseTo(10, 6);
+    expect(repriceCcusageCost("opencode", `${NEW_CODEX_MODEL}-free`, tokens, 0)).toBe(0);
+    // A source's own non-family guess never applies: unknown models stay $0.
+    expect(repriceCcusageCost("hermes", "gpt-9-unreleased", tokens, 0)).toBe(0);
+  });
+
+  it("prices a Hermes ChatGPT-subscription day ccusage reported at $0", () => {
+    setLivePricing(LIVE);
+    const [entry] = mapCcusageDaily(
+      "hermes",
+      { daily: [{ date: "2026-11-03", totalCost: 0, modelBreakdowns: [{ modelName: NEW_CODEX_MODEL, inputTokens: 1_000_000, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, cost: 0 }] }] },
+      Date.parse("2026-11-07"),
+    );
+    expect(entry).toMatchObject({ tool: "hermes", model: NEW_CODEX_MODEL });
+    expect(entry.costUSD).toBeCloseTo(10, 6);
   });
 
   it("keeps ccusage's positive Codex cost when only a family guess is available", () => {

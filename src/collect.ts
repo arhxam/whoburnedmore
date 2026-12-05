@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -153,9 +155,9 @@ function normCost(n: unknown): number {
  * Sources whose ccusage cost is derived from a token price table rather than
  * read from the agent's own billing record. When that table predates a model,
  * ccusage reports real tokens at $0; our shared table (refreshed from LiteLLM
- * each run) may already know the model. Sources such as OpenCode record the
- * provider's actual charge, where $0 can be a genuinely free model, so they
- * are deliberately excluded.
+ * each run) may already know the model, and for these a family-tier guess is
+ * used as a last resort. Sources such as OpenCode record the provider's
+ * actual charge: theirs is only filled when it is $0 (see repriceCcusageCost).
  */
 const PRICE_TABLE_COST_SOURCES: ReadonlySet<string> = new Set(["claude", "codex"]);
 
@@ -176,8 +178,13 @@ export function repriceCcusageCost(
   ccusageCostUSD: number,
 ): number {
   const known = model.length > 0 && model !== "unknown";
-  if (!known || !PRICE_TABLE_COST_SOURCES.has(tool)) {
-    return ccusageCostUSD > 0 ? ccusageCostUSD : 0;
+  if (!known) return ccusageCostUSD > 0 ? ccusageCostUSD : 0;
+  if (!PRICE_TABLE_COST_SOURCES.has(tool)) {
+    // Agents that record their own charge write $0 for a run their ChatGPT /
+    // Claude / Copilot subscription covered (Hermes "included", OpenCode, Pi
+    // on an OAuth plan). Fill only that $0 from the table (strict lookup, no
+    // guess; free models stay free) — the same rule the server applies.
+    return floorCostAtListPrice(tool, model, tokens, ccusageCostUSD);
   }
   const floored = floorCostAtListPrice(tool, model, tokens, ccusageCostUSD);
   if (floored > 0) return floored;
@@ -781,6 +788,36 @@ async function runCcusage(
 }
 
 /**
+ * Every Hermes Agent home on this machine. Hermes keeps one `state.db` per
+ * profile: the default home (`$HERMES_HOME`, else `~/.hermes`) and each named
+ * profile under `<root>/profiles/<name>/` (`hermes -p <name>`, gateway bots,
+ * cron agents). ccusage reads only the one home it is pointed at, so usage in
+ * named profiles was silently missing. A HERMES_HOME that is itself a profile
+ * dir (`<root>/profiles/<name>`) widens to its root, so every profile is read
+ * once whichever one the shell happens to have active.
+ */
+export function hermesHomes(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string[] {
+  let root = env.HERMES_HOME?.trim() || join(home, ".hermes");
+  if (basename(dirname(root)) === "profiles") root = dirname(dirname(root));
+  const homes = [root];
+  let names: string[] = [];
+  try {
+    names = readdirSync(join(root, "profiles"));
+  } catch {
+    return homes;
+  }
+  for (const name of names.sort()) {
+    if (name.startsWith(".")) continue; // profiles/.deleted tombstones
+    const dir = join(root, "profiles", name);
+    if (existsSync(join(dir, "state.db"))) homes.push(dir);
+  }
+  return homes;
+}
+
+/**
  * Progress callback for the collection pipeline: invoked once per stage with the
  * number of stages completed, the total, and a short label for the stage just
  * started. Drives the CLI's loading bar; optional everywhere else.
@@ -914,13 +951,19 @@ export async function collectAll(
         tick();
         return { source, mapped: [] as DailyUsageEntry[] };
       }
-      const json = await runCcusage(cmd, [
-        ...prefixArgs,
-        source,
-        "daily",
-        "--json",
-        "--offline",
-      ]);
+      const args = [...prefixArgs, source, "daily", "--json", "--offline"];
+      if (source === "hermes") {
+        // One ccusage pass per Hermes profile; each state.db is a distinct
+        // store, so rows that share (date, model) are summed by dedupeDaily.
+        const mapped: DailyUsageEntry[] = [];
+        for (const hermesHome of hermesHomes()) {
+          const json = await runCcusage(cmd, args, { ...process.env, HERMES_HOME: hermesHome });
+          if (json) mapped.push(...mapCcusageDaily(source, json));
+        }
+        tick();
+        return { source, mapped };
+      }
+      const json = await runCcusage(cmd, args);
       tick();
       return { source, mapped: json ? mapCcusageDaily(source, json) : [] };
     },
