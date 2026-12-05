@@ -750,12 +750,13 @@ async function runCcusageOnce(
   args: string[],
   env?: NodeJS.ProcessEnv,
   timeoutMs: number = CCUSAGE_TIMEOUT_MS,
+  maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
 ): Promise<{ json: unknown | null; transient: boolean }> {
   try {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: "utf8",
       windowsHide: true,
-      maxBuffer: CCUSAGE_MAX_BUFFER_BYTES,
+      maxBuffer,
       // A single source shouldn't be able to hang the whole run: a hung source
       // gets killed and (if transient) retried once below rather than stalling
       // everything for minutes. The claude/codex fallback passes a longer cap —
@@ -779,13 +780,20 @@ async function runCcusage(
   args: string[],
   env?: NodeJS.ProcessEnv,
   timeoutMs: number = CCUSAGE_TIMEOUT_MS,
+  maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
 ): Promise<unknown | null> {
-  const first = await runCcusageOnce(cmd, args, env, timeoutMs);
+  const first = await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer);
   if (first.json !== null || !first.transient) return first.json;
   // One retry on a transient failure so a flaky source stays in the report
   // run-to-run (data consistency) rather than dropping out intermittently.
-  return (await runCcusageOnce(cmd, args, env, timeoutMs)).json;
+  return (await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer)).json;
 }
+
+/**
+ * Buffer for a per-session Hermes report: ~560 bytes per session, so 32 MB
+ * overflowed at ~60k sessions (long-running gateway/cron profiles).
+ */
+const HERMES_SESSION_MAX_BUFFER_BYTES = 512 * 1024 * 1024;
 
 /**
  * Every Hermes Agent home on this machine. Hermes keeps one `state.db` per
@@ -800,13 +808,17 @@ export function hermesHomes(
   env: NodeJS.ProcessEnv = process.env,
   home: string = homedir(),
 ): string[] {
-  let root = env.HERMES_HOME?.trim() || join(home, ".hermes");
+  const configured = env.HERMES_HOME?.trim() || join(home, ".hermes");
+  let root = configured;
   if (basename(dirname(root)) === "profiles") root = dirname(dirname(root));
   const homes = [root];
   let names: string[] = [];
   try {
     names = readdirSync(join(root, "profiles"));
   } catch {
+    // profiles/ unreadable (e.g. a shared server's 0711 dir): still read the
+    // profile HERMES_HOME names directly.
+    if (configured !== root) homes.push(configured);
     return homes;
   }
   for (const name of names.sort()) {
@@ -817,8 +829,11 @@ export function hermesHomes(
   return homes;
 }
 
-/** One Hermes home's ccusage reports; null when either read failed. */
-export type HermesHomeRead = { daily: unknown; sessions: unknown } | null;
+/**
+ * One Hermes home's ccusage reports: null when the daily read failed;
+ * `sessions` null when only the session-id read failed (no dedupe possible).
+ */
+export type HermesHomeRead = { daily: unknown; sessions: unknown | null } | null;
 
 /**
  * Merge per-profile Hermes reads into one source's daily entries.
@@ -830,6 +845,9 @@ export type HermesHomeRead = { daily: unknown; sessions: unknown } | null;
  *   builds' `profile create --clone-all` copied state.db verbatim, and a
  *   profile dir can be a symlink; reading such a copy would count every shared
  *   session twice (the daily report carries no session ids to dedupe by).
+ * - A home whose session-id read failed (only its daily read worked) is still
+ *   counted: a huge profile must not make Hermes vanish from every sync, and a
+ *   verbatim clone is rare (the realpath check already catches symlinks).
  */
 export function mergeHermesReads(
   reads: readonly HermesHomeRead[],
@@ -839,6 +857,10 @@ export function mergeHermesReads(
   const out: DailyUsageEntry[] = [];
   for (const read of reads) {
     if (read === null) return null;
+    if (read.sessions === null) {
+      out.push(...mapCcusageDaily("hermes", read.daily, now));
+      continue;
+    }
     const list = (read.sessions as { sessions?: unknown } | null)?.sessions;
     const ids = (Array.isArray(list) ? list : [])
       .map((s) => (s as { sessionId?: unknown } | null)?.sessionId)
@@ -878,8 +900,18 @@ async function collectHermesHomes(
     if (realDbs.has(realDb)) continue;
     realDbs.add(realDb);
     const daily = await runCcusage(cmd, report("daily"), envFor(dir));
-    const sessions = daily ? await runCcusage(cmd, report("session"), envFor(dir)) : null;
-    reads.push(daily && sessions ? { daily, sessions } : null);
+    if (!daily) {
+      reads.push(null);
+      continue;
+    }
+    const sessions = await runCcusage(
+      cmd,
+      report("session"),
+      envFor(dir),
+      CCUSAGE_AGGREGATE_TIMEOUT_MS,
+      HERMES_SESSION_MAX_BUFFER_BYTES,
+    );
+    reads.push({ daily, sessions });
   }
   return mergeHermesReads(reads) ?? [];
 }

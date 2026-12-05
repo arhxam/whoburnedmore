@@ -34,6 +34,12 @@ describe("hermesHomes", () => {
     expect(hermesHomes(env, "/nowhere")).toHaveLength(3);
   });
 
+  it("keeps the profile HERMES_HOME names when profiles/ cannot be listed", () => {
+    const home = mkdtempSync(join(tmpdir(), "wbm-hermes-unlisted-"));
+    const named = join(home, "srv", "profiles", "bot");
+    expect(hermesHomes({ HERMES_HOME: named }, "/nowhere")).toEqual([join(home, "srv"), named]);
+  });
+
   it("falls back to just the home when there are no profiles", () => {
     const home = mkdtempSync(join(tmpdir(), "wbm-hermes-none-"));
     expect(hermesHomes({}, home)).toEqual([join(home, ".hermes")]);
@@ -72,7 +78,18 @@ describe("mergeHermesReads", () => {
     expect(out!.map((e) => [e.model, e.inputTokens])).toEqual([["gpt-5.5", 100], ["gpt-5.4", 7]]);
   });
 
-  it("drops Hermes for the sync when any profile failed to read", () => {
+  it("still counts a profile whose session-id read failed (no dedupe possible)", () => {
+    const out = mergeHermesReads(
+      [
+        { daily: day("gpt-5.5", 100), sessions: sessions("a") },
+        { daily: day("gpt-5.4", 9), sessions: null },
+      ],
+      NOW,
+    );
+    expect(out!.map((e) => [e.model, e.inputTokens])).toEqual([["gpt-5.5", 100], ["gpt-5.4", 9]]);
+  });
+
+  it("drops Hermes for the sync when any profile's daily read failed", () => {
     expect(mergeHermesReads([{ daily: day("gpt-5.5", 100), sessions: sessions("a") }, null], NOW)).toBeNull();
   });
 });
