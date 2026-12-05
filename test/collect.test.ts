@@ -566,7 +566,7 @@ describe("mapCcusageDaily", () => {
     expect(entries[0].costUSD).toBeCloseTo(1.75, 6);
   });
 
-  it("keeps a $0 day at $0 for unknown models and for sources that record real charges", () => {
+  it("keeps a $0 day at $0 for unknown and free models, fills a subscription $0 day", () => {
     const unknown = mapCcusageDaily("codex", {
       daily: [
         {
@@ -577,19 +577,22 @@ describe("mapCcusageDaily", () => {
       ],
     });
     expect(unknown[0].costUSD).toBe(0);
-    // OpenCode stores the provider's actual charge; a free model stays free.
-    const opencode = mapCcusageDaily("opencode", {
-      daily: [
-        {
-          date: "2026-02-05",
-          inputTokens: 1_000_000,
-          outputTokens: 0,
-          totalCost: 0,
-          modelsUsed: ["gpt-5.3-codex"],
-        },
-      ],
-    });
-    expect(opencode[0].costUSD).toBe(0);
+    // OpenCode stores the provider's actual charge: $0 on a paid model is a
+    // subscription-covered run (priced at list), a "-free" model stays free.
+    const opencodeDay = (model: string) =>
+      mapCcusageDaily("opencode", {
+        daily: [
+          {
+            date: "2026-02-05",
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            totalCost: 0,
+            modelsUsed: [model],
+          },
+        ],
+      });
+    expect(opencodeDay("gpt-5.3-codex")[0].costUSD).toBeCloseTo(1.75, 6);
+    expect(opencodeDay("gpt-5.3-codex-free")[0].costUSD).toBe(0);
   });
 
   it("raises a Codex cost below the table's list price to list price", () => {

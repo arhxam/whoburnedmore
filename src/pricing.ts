@@ -339,16 +339,54 @@ export function tableCostUSD(model: string, t: PricingTokenCounts): number | nul
  * an old CLI or ccusage bundle that predates the model ($0), or a day cost
  * split across models by token share — never a real discount. Tools that
  * record the vendor's actual charge (OpenCode, Cursor, Amp...) can be
- * legitimately free or discounted and are excluded.
+ * legitimately discounted, so for them only a $0 row is filled (see
+ * floorCostAtListPrice).
  */
 export const LIST_PRICE_TOOLS: ReadonlySet<string> = new Set(["claude", "codex"]);
 
 /**
- * Raise a list-price tool's recorded cost to at least the table's list price
- * for its tokens. A HIGHER recorded cost is kept: per-request premiums the
- * daily totals can't reproduce (long-context tiers, priority/fast mode) only
- * ever add. Unknown models, guessed (family-tier) prices and other tools pass
- * through unchanged. The result never exceeds the server's $/token ceiling.
+ * A model id that names itself free ("deepseek-v4-flash-free",
+ * "qwen/qwen4-max:free", "kilo-auto/free"): a promo or free-tier route whose
+ * $0 is the genuine price, even when the paid sibling is in the price table.
+ */
+export function isFreeModelId(model: string): boolean {
+  return /(?:^|[-:_/.])free(?:$|[-:_/.])/i.test(model.trim());
+}
+
+/**
+ * A model id that only a local runtime produces: GGUF files, llama.cpp
+ * quantization tags ("Q4_K_M", "q8_0"), Ollama tags (":latest", ":32b"), MLX
+ * and N-bit builds, abliterated finetunes. Run on the user's own hardware, so
+ * there is no API bill to price, even when the base model's id is in the table.
+ */
+export function isLocalModelId(model: string): boolean {
+  const m = model.trim().toLowerCase();
+  return (
+    /gguf|(?:^|[-_.:/])mlx(?:$|[-_.:/])|abliterated/.test(m) ||
+    /(?:^|[-_.:/])(?:i?q\d(?:_[0-9a-z]+)*|\d+-?bit)(?:$|[-_.:/])/.test(m) ||
+    /:(?:latest|\d+(?:\.\d+)?[bm])$/.test(m)
+  );
+}
+
+/**
+ * Raise a recorded cost to the table's list price for its tokens.
+ *
+ * - Claude Code / Codex (LIST_PRICE_TOOLS): any cost below list price is a
+ *   pricing failure, so it is raised to list price.
+ * - Every other agent: only a $0 cost with real tokens is filled. Agents that
+ *   record their own charge write $0 when the run was covered by a
+ *   subscription (Hermes / OpenCode / Pi / OpenClaw on a ChatGPT, Claude or
+ *   Copilot plan record "included"), or when their bundled price list predates
+ *   the model. Burn is the API-list-price value of the tokens, the same rule
+ *   Claude Code on a Max plan already gets. A non-zero recorded cost is the
+ *   vendor's real (possibly discounted) charge and is kept.
+ * - Models that name themselves free or are local-runtime builds
+ *   (isFreeModelId / isLocalModelId) are never raised, for any tool.
+ *
+ * A HIGHER recorded cost is always kept: per-request premiums the daily
+ * totals can't reproduce (long-context tiers, priority/fast mode) only ever
+ * add. Unknown models and guessed (family-tier) prices pass through unchanged.
+ * The result never exceeds the server's $/token ceiling.
  */
 export function floorCostAtListPrice(
   tool: string,
@@ -357,7 +395,10 @@ export function floorCostAtListPrice(
   recordedCostUSD: number,
 ): number {
   const recorded = Number.isFinite(recordedCostUSD) && recordedCostUSD > 0 ? recordedCostUSD : 0;
-  if (!LIST_PRICE_TOOLS.has(tool)) return recorded;
+  // Free-named and local models are never priced (for any tool: a "-free"
+  // id tail-trims to its paid sibling in the strict lookup).
+  if (isFreeModelId(model) || isLocalModelId(model)) return recorded;
+  if (!LIST_PRICE_TOOLS.has(tool) && recorded > 0) return recorded;
   const table = tableCostUSD(model, t);
   if (table === null || table <= recorded) return recorded;
   const tokens = t.inputTokens + t.outputTokens + t.cacheCreationTokens + t.cacheReadTokens;
