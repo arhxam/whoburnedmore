@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { hermesHomes } from "../src/collect.js";
+import { hermesHomes, mergeHermesReads } from "../src/collect.js";
 
 function fixture(): string {
   const home = mkdtempSync(join(tmpdir(), "wbm-hermes-"));
@@ -38,5 +38,41 @@ describe("hermesHomes", () => {
     const home = mkdtempSync(join(tmpdir(), "wbm-hermes-none-"));
     expect(hermesHomes({}, home)).toEqual([join(home, ".hermes")]);
     expect(hermesHomes({ HERMES_HOME: "  " }, home)).toEqual([join(home, ".hermes")]);
+  });
+});
+
+describe("mergeHermesReads", () => {
+  const NOW = Date.parse("2026-12-05T12:00:00Z");
+  const day = (model: string, inputTokens: number) => ({
+    daily: [{ date: "2026-12-04", totalCost: 1, modelBreakdowns: [{ modelName: model, inputTokens, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, cost: 1 }] }],
+  });
+  const sessions = (...ids: string[]) => ({ sessions: ids.map((sessionId) => ({ sessionId })) });
+
+  it("adds up distinct profiles", () => {
+    const out = mergeHermesReads(
+      [
+        { daily: day("gpt-5.5", 100), sessions: sessions("a", "b") },
+        { daily: day("gpt-5.5", 50), sessions: sessions("c") },
+      ],
+      NOW,
+    );
+    expect(out!.map((e) => [e.model, e.inputTokens])).toEqual([["gpt-5.5", 100], ["gpt-5.5", 50]]);
+  });
+
+  it("skips a profile whose state.db is a copy of one already read", () => {
+    const out = mergeHermesReads(
+      [
+        { daily: day("gpt-5.5", 100), sessions: sessions("a", "b") },
+        // --clone-all copy: the root's sessions plus one new one.
+        { daily: day("gpt-5.5", 130), sessions: sessions("a", "b", "z") },
+        { daily: day("gpt-5.4", 7), sessions: sessions("c") },
+      ],
+      NOW,
+    );
+    expect(out!.map((e) => [e.model, e.inputTokens])).toEqual([["gpt-5.5", 100], ["gpt-5.4", 7]]);
+  });
+
+  it("drops Hermes for the sync when any profile failed to read", () => {
+    expect(mergeHermesReads([{ daily: day("gpt-5.5", 100), sessions: sessions("a") }, null], NOW)).toBeNull();
   });
 });

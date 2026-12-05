@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -817,6 +817,73 @@ export function hermesHomes(
   return homes;
 }
 
+/** One Hermes home's ccusage reports; null when either read failed. */
+export type HermesHomeRead = { daily: unknown; sessions: unknown } | null;
+
+/**
+ * Merge per-profile Hermes reads into one source's daily entries.
+ *
+ * - Any failed read drops Hermes from this sync (returns null): a partial sum
+ *   would overwrite the stored days inside the resubmit window with a smaller
+ *   number, and the next full sync would look like a restated history.
+ * - A home whose session ids overlap one already read is skipped. Older Hermes
+ *   builds' `profile create --clone-all` copied state.db verbatim, and a
+ *   profile dir can be a symlink; reading such a copy would count every shared
+ *   session twice (the daily report carries no session ids to dedupe by).
+ */
+export function mergeHermesReads(
+  reads: readonly HermesHomeRead[],
+  now: number = Date.now(),
+): DailyUsageEntry[] | null {
+  const seen = new Set<string>();
+  const out: DailyUsageEntry[] = [];
+  for (const read of reads) {
+    if (read === null) return null;
+    const list = (read.sessions as { sessions?: unknown } | null)?.sessions;
+    const ids = (Array.isArray(list) ? list : [])
+      .map((s) => (s as { sessionId?: unknown } | null)?.sessionId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (ids.some((id) => seen.has(id))) continue;
+    for (const id of ids) seen.add(id);
+    out.push(...mapCcusageDaily("hermes", read.daily, now));
+  }
+  return out;
+}
+
+/**
+ * Read every Hermes home (default + named profiles). With a single home this
+ * is the plain `ccusage hermes daily` probe; with profiles, each home's
+ * session ids are read too so copied databases are never double counted.
+ */
+async function collectHermesHomes(
+  cmd: string,
+  prefixArgs: string[],
+): Promise<DailyUsageEntry[]> {
+  const report = (kind: string) => [...prefixArgs, "hermes", kind, "--json", "--offline"];
+  const homes = hermesHomes();
+  const envFor = (dir: string) => ({ ...process.env, HERMES_HOME: dir });
+  if (homes.length === 1) {
+    const json = await runCcusage(cmd, report("daily"), envFor(homes[0]!));
+    return json ? mapCcusageDaily("hermes", json) : [];
+  }
+  const reads: HermesHomeRead[] = [];
+  const realDbs = new Set<string>();
+  for (const dir of homes) {
+    let realDb: string;
+    try {
+      realDb = realpathSync(join(dir, "state.db"));
+    } catch {
+      continue; // no state.db in this home (e.g. only profiles are used)
+    }
+    if (realDbs.has(realDb)) continue;
+    realDbs.add(realDb);
+    const daily = await runCcusage(cmd, report("daily"), envFor(dir));
+    const sessions = daily ? await runCcusage(cmd, report("session"), envFor(dir)) : null;
+    reads.push(daily && sessions ? { daily, sessions } : null);
+  }
+  return mergeHermesReads(reads) ?? [];
+}
+
 /**
  * Progress callback for the collection pipeline: invoked once per stage with the
  * number of stages completed, the total, and a short label for the stage just
@@ -953,13 +1020,9 @@ export async function collectAll(
       }
       const args = [...prefixArgs, source, "daily", "--json", "--offline"];
       if (source === "hermes") {
-        // One ccusage pass per Hermes profile; each state.db is a distinct
-        // store, so rows that share (date, model) are summed by dedupeDaily.
-        const mapped: DailyUsageEntry[] = [];
-        for (const hermesHome of hermesHomes()) {
-          const json = await runCcusage(cmd, args, { ...process.env, HERMES_HOME: hermesHome });
-          if (json) mapped.push(...mapCcusageDaily(source, json));
-        }
+        // One ccusage pass per Hermes profile; distinct stores, so rows that
+        // share (date, model) are summed by dedupeDaily.
+        const mapped = await collectHermesHomes(cmd, prefixArgs);
         tick();
         return { source, mapped };
       }
