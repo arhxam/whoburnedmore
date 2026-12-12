@@ -32,7 +32,7 @@ import {
   nativeCachePath,
   readFilesWithCache,
 } from "./file-cache.js";
-import { readJsonlStream } from "./jsonl-stream.js";
+import { readJsonlStream, RequestBudgetExceeded, type JsonlReadFailure } from "./jsonl-stream.js";
 import { localUsageDate } from "./usage-date.js";
 
 /** One deduped provider request extracted from a transcript line. */
@@ -171,7 +171,7 @@ export function accumulateClaudeLines(
 
 /** Bound retained request data as well as the pending JSONL record. Long tool
  * output does not consume this budget; only distinct usage records do. */
-const MAX_CLAUDE_REQUEST_BYTES = 64 * 1024 * 1024;
+export const MAX_CLAUDE_REQUEST_BYTES = 64 * 1024 * 1024;
 function boundedLineAccumulator(acc: ClaudeAccumulator, maxBytes = MAX_CLAUDE_REQUEST_BYTES): (line: string) => void {
   const size = (r: ParsedRequest) => 256 + 2 * (r.key.length + r.model.length + r.date.length);
   let retainedBytes = [...acc.values()].reduce((total, r) => total + size(r), 0);
@@ -181,7 +181,7 @@ function boundedLineAccumulator(acc: ClaudeAccumulator, maxBytes = MAX_CLAUDE_RE
     const previous = acc.get(r.key);
     if (previous && reqTokens(r) <= reqTokens(previous)) return;
     const nextBytes = retainedBytes + size(r) - (previous ? size(previous) : 0);
-    if (nextBytes > maxBytes) throw new Error("Claude request memory budget exceeded");
+    if (nextBytes > maxBytes) throw new RequestBudgetExceeded("Claude request memory budget exceeded");
     acc.set(r.key, r);
     retainedBytes = nextBytes;
   };
@@ -490,7 +490,7 @@ export async function collectClaudeNative(
 export async function collectClaudeRequests(
   env = process.env,
   opts: { budgetMs?: number; now?: () => number; maxFileBytes?: number; maxRequestBytes?: number } = {},
-): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean }> {
+): Promise<{ requests: ParsedRequest[]; found: boolean; reason?: JsonlReadFailure }> {
   const dirs = resolveClaudeProjectDirs(env);
   const files: string[] = [];
   for (const dir of dirs) files.push(...(await listJsonl(dir)));
@@ -503,7 +503,7 @@ export async function collectClaudeRequests(
   let skipped = false;
   for (const f of files) {
     if (now() > deadline) {
-      return { requests: [], found: false, timedOut: true };
+      return { requests: [], found: false, reason: "timed-out" };
     }
     const read = await readJsonlStream(f, onLine, {
       maxLineBytes: opts.maxFileBytes,
@@ -518,8 +518,8 @@ export async function collectClaudeRequests(
     }
     if (!read.ok) {
       // Never expose a partial verification skeleton as complete.
-      return { requests: [], found: false, timedOut: true };
+      return { requests: [], found: false, reason: read.reason };
     }
   }
-  return { requests: [...acc.values()], found: true, ...(skipped ? { timedOut: true } : {}) };
+  return { requests: [...acc.values()], found: true, ...(skipped ? { reason: "permission-denied" } : {}) };
 }

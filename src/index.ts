@@ -50,7 +50,7 @@ import { daemonLoop } from "./daemon.js";
 import { collectAll, type ProgressFn } from "./collect.js";
 import { antigravityNoticeLines, detectAntigravity } from "./antigravity.js";
 import { collectClaudeRequests } from "./native/claude.js";
-import { prepareVerifyUpload } from "./verify-upload.js";
+import { prepareVerifyUpload, verifyReadFailureLines } from "./verify-upload.js";
 import {
   autoSyncOptedOut,
   clearAuth,
@@ -898,20 +898,13 @@ async function runVerify(): Promise<void> {
   // `verify` is an interactive, user-initiated command, so it gets a longer read
   // budget than background collection: heavy users are exactly the ones most
   // likely to need verification.
-  const { requests, found, timedOut } = await collectClaudeRequests(process.env, {
+  const { requests, found, reason } = await collectClaudeRequests(process.env, {
     budgetMs: VERIFY_READ_BUDGET_MS,
   });
-  if (timedOut === true && requests.length === 0) {
-    console.log(
-      pc.yellow(
-        "  Your Claude Code logs are too large to finish reading in time, so nothing was sent.",
-      ),
-    );
-    console.log(
-      pc.dim(
-        "  Try again when the machine is idle, or file a written appeal at whoburnedmore.com/appeal.",
-      ),
-    );
+  if (reason && requests.length === 0) {
+    const [message, hint] = verifyReadFailureLines(reason);
+    console.log(pc.yellow(`  ${message}`));
+    console.log(pc.dim(`  ${hint}`));
     return;
   }
   if (!found || requests.length === 0) {
@@ -926,12 +919,8 @@ async function runVerify(): Promise<void> {
     return;
   }
 
-  // Bound the upload to the most-recent requests. A wall-clock timeout also
-  // means the corpus is partial even when fewer than the numeric cap were read.
-  const { records, truncated } = prepareVerifyUpload(
-    requests,
-    timedOut === true,
-  );
+  // Skipped permission-denied files make the scan partial even below the cap.
+  const { records, truncated } = prepareVerifyUpload(requests, reason !== undefined);
 
   console.log(
     pc.dim(

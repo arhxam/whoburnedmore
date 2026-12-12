@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ParsedRequest } from "../src/native/claude.js";
-import { prepareVerifyUpload } from "../src/verify-upload.js";
+import { prepareVerifyUpload, verifyReadFailureLines } from "../src/verify-upload.js";
 
 const request = (key: string, ts: number, model = "claude-sonnet-4-6"): ParsedRequest => ({
   key,
@@ -14,8 +14,23 @@ const request = (key: string, ts: number, model = "claude-sonnet-4-6"): ParsedRe
   cacheReadTokens: 20,
 });
 
+describe("verify read failures", () => {
+  it.each([
+    ["request-budget", /64 MiB.*memory/i],
+    ["too-large", /single.*line/i],
+    ["unreadable", /could not read/i],
+    ["permission-denied", /permission/i],
+    ["timed-out", /time limit/i],
+  ] as const)("explains %s and only suggests an idle retry for a timeout", (reason, expected) => {
+    const [message, hint] = verifyReadFailureLines(reason);
+    expect(message).toMatch(expected);
+    expect(message).toContain("nothing was sent");
+    expect(hint.includes("idle")).toBe(reason === "timed-out");
+  });
+});
+
 describe("prepareVerifyUpload", () => {
-  it("marks a timed-out local scan as truncated even when it is below the row cap", () => {
+  it("marks a scan with skipped files as truncated even below the row cap", () => {
     const prepared = prepareVerifyUpload([request("provider-id", 100)], true);
     expect(prepared.truncated).toBe(true);
     expect(prepared.records).toHaveLength(1);

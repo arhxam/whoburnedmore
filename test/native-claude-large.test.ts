@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { unlinkSync } from "node:fs";
 import { appendFile, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,7 +54,7 @@ describe("large Claude transcripts", () => {
       expect(result).toMatchObject({ found: false, entries: [], timedOut: true });
       expect(JSON.parse(await readFile(nativeCachePath("claude", env), "utf8")).files[session]).toBeUndefined();
       expect(await collectClaudeRequests(env, { maxRequestBytes: 400 }))
-        .toEqual({ found: false, requests: [], timedOut: true });
+        .toEqual({ found: false, requests: [], reason: "request-budget" });
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -69,7 +70,29 @@ describe("large Claude transcripts", () => {
       const cached = JSON.parse(await readFile(nativeCachePath("claude", env), "utf8"));
       expect(cached.files[session]).toBeUndefined();
       const verify = await collectClaudeRequests(env, { maxFileBytes: 1024 });
-      expect(verify).toEqual({ found: false, requests: [], timedOut: true });
+      expect(verify).toEqual({ found: false, requests: [], reason: "too-large" });
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("distinguishes a verify deadline from a transcript that vanished after listing", async () => {
+    const { dir, project, env } = await corpus();
+    try {
+      const path = join(project, "session.jsonl");
+      await writeFile(path, usage("first", 20) + "\n" + usage("second", 30));
+      // Expire before opening the file, then while streaming it.
+      for (const budgetMs of [0, 3]) {
+        let clock = 0;
+        expect(await collectClaudeRequests(env, { budgetMs, now: () => clock++ }))
+          .toEqual({ found: false, requests: [], reason: "timed-out" });
+      }
+      let removed = false;
+      const now = () => {
+        if (!removed) unlinkSync(path);
+        removed = true;
+        return 0;
+      };
+      expect(await collectClaudeRequests(env, { now }))
+        .toEqual({ found: false, requests: [], reason: "unreadable" });
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });
