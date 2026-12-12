@@ -577,9 +577,10 @@ struct ConnectButton: View {
     }
 
     /// A stored token is already a sign-in. Turn sync on instead of opening
-    /// another browser device flow.
+    /// another browser device flow. If sync is already on and we still landed
+    /// here, the stored sign-in isn't usable, so run the real sign-in.
     private func begin() {
-        if WbmClient.hasCliToken() {
+        if WbmClient.hasCliToken() && !model.settings.syncEnabled {
             model.setLeaderboardSyncEnabled(true)
             return
         }
