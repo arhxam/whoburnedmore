@@ -20,17 +20,32 @@ server** so you land on the public leaderboard and get a shareable dashboard.
 
 Your **first run signs you in** — the CLI opens a page and you approve a short code — then
 binds this machine to your account so your usage lands on the leaderboard under your handle.
-(Prefer to stay fully offline? `--local` never signs in and never uploads.)
+(Prefer to stay offline? Use `--local` and decline the optional publish prompt.)
 
 ### What leaves your machine
 
-Only **daily aggregate numbers** — date, tool, model, token counts, and estimated cost
-(plus optional per-session / per-tool rollups). **Never** your prompts, your code, file
-contents, or file paths. Run `private` to drop off the board, `remove` to delete your
-dashboard and its data, or use `--local` to stay fully offline.
+**Normal runs and background sync** upload daily usage totals: date, tool, model, token
+counts, estimated cost and request counts when available. They can also send time-window
+totals, tool/skill names and counts, and aggregate main-agent/subagent message and token
+counts. Sync includes CLI, timezone and device metadata, plus any requested board/org
+scope. Per-session rollups, session identifiers and project names are not uploaded.
 
-> Want a 100%-local report that makes **no** network calls at all? Use `npx whoburnedmore
-> --local`, which builds an HTML dashboard on your machine and uploads nothing.
+**Opt-in verification is different:** `verify` sends a bounded per-request breakdown
+from local Claude Code logs, including dates, timestamps, model, token counts and hashed
+request identifiers. An interactive sync can also offer “Verify now?” for a suppressed
+account; accepting starts this separate flow. Background sync does not send it. Neither
+flow uploads prompts, code, file contents or file paths. See
+[SECURITY.md](./SECURITY.md#what-leaves-your-machine) for payload details and source links.
+
+Run `private` to drop off the board or `remove` to delete your dashboard and its data.
+Use `--dry-run` to preview the normal usage payload without submitting it.
+At most once a day the CLI also asks the npm registry for the latest version number, a
+plain GET that sends nothing about you (see below).
+
+> Want a local report with **no** network calls? `npx whoburnedmore --local` builds an
+> HTML dashboard offline. In an interactive terminal it then offers to publish; decline
+> that default-no prompt to keep everything local. Accepting signs in and uploads the
+> normal sync payload.
 
 ## Supported sources
 
@@ -86,7 +101,11 @@ After your first run, a background sync keeps your page fresh automatically
 every 15 minutes (`uninstall-sync` to stop). The installed background job runs
 the exact CLI version that installed it, with npm lifecycle scripts disabled.
 Run an updated CLI in the foreground to repair the job and advance its version;
-background jobs do not automatically download a newer release. The server endpoint is
+background jobs do not automatically download a newer release. To make that
+visible, the CLI checks the npm registry for a newer release at most once a day
+(a small read-only GET, skipped in `--local` and `--dry-run`; opt out with
+`WHOBURNEDMORE_VERSION_CHECK_OFFLINE=1`) and prints an upgrade note after
+foreground runs and in `npx whoburnedmore status` when one exists. The server endpoint is
 overridable with `WHOBURNEDMORE_API`.
 
 On Windows, sync runs while you are signed in using a windowless Windows Script

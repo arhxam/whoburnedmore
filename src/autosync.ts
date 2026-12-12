@@ -54,7 +54,7 @@ const STABLE_NPM_CANDIDATES = [
 ];
 
 const require = createRequire(import.meta.url);
-const CLI_VERSION = (require("../package.json") as { version: string }).version;
+export const CLI_VERSION = (require("../package.json") as { version: string }).version;
 // A background scheduler is an unattended code-execution boundary. Pin it to
 // the exact reviewed CLI that installed the job; foreground upgrades reconcile
 // the job and deliberately advance this pin. Never execute the mutable `latest`
@@ -115,6 +115,7 @@ const FORWARDED_ENV_VARS = [
   "XDG_CONFIG_HOME", // base for the default config dir
   "CLAUDE_CONFIG_DIR", // a primary usage-collection source
   "DEVIN_SESSIONS_DIR", // Devin's data root override (native/devin.ts)
+  "WHOBURNEDMORE_VERSION_CHECK_OFFLINE", // opt-out of the daily npm version check
   // Usage is bucketed by local calendar day and the native parse caches record
   // the zone: a shell TZ that differs from the system zone must reach the
   // background job too, or the two runs bucket differently and keep
