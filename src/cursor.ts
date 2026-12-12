@@ -3,8 +3,9 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
-import type { BlockEntry, DailyUsageEntry } from "./shared.js";
+import { cursorEventTool, type BlockEntry, type DailyUsageEntry } from "./shared.js";
 import { readJsonResponseCapped } from "./http-bounds.js";
+import { sanitizeMachineLabel } from "./wire-sanitize.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { collectCursorViaTokscale } from "./tokscale.js";
 
@@ -101,6 +102,12 @@ export function cursorCookie(token: string): string | null {
 interface CursorEvent {
   timestamp?: string;
   model?: string;
+  /**
+   * `grok-bot` or `cursor` on Cursor's usage-event APIs (absent before
+   * 2026-07-19). Deliberately NOT the split key: the model id is, because
+   * stored rows and older CLIs already carry it. See cursorEventTool.
+   */
+  product?: string;
   tokenUsage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -116,8 +123,10 @@ function num(n: unknown): number {
 }
 
 /**
- * Fold Cursor usage events into daily (date × model) entries tagged tool
- * "cursor", plus hour-of-day blocks for the peak-hours view. Pure + tested.
+ * Fold Cursor usage events into daily (date × model) entries, plus hour-of-day
+ * blocks for the peak-hours view. Grok Bot is metered on the Cursor account
+ * under its own model ids (`grok-bot-*`, `sand-*`); those rows are tagged tool
+ * "grokbot", everything else "cursor". Pure + tested.
  */
 export function mapCursorEvents(events: CursorEvent[]): {
   entries: DailyUsageEntry[];
@@ -149,7 +158,10 @@ export function mapCursorEvents(events: CursorEvent[]): {
       byDay.get(key) ??
       ({
         date,
-        tool: "cursor",
+        // Only a model id that crosses the wire unchanged may move: one the
+        // sanitizer hashes would reach the API as `model-<hash>`, which it can
+        // no longer map, so 0.9.32 and older CLIs would file it differently.
+        tool: sanitizeMachineLabel(model, "model", 128) === model ? cursorEventTool(model) : "cursor",
         model,
         inputTokens: 0,
         outputTokens: 0,
@@ -191,6 +203,7 @@ export async function fetchCursorEvents(
   pageSize = 500,
 ): Promise<CursorEvent[]> {
   const all: CursorEvent[] = [];
+  let reachedEnd = false;
   for (let page = 1; page <= maxPages; page++) {
     const res = await fetch(EVENTS_URL, {
       method: "POST",
@@ -218,9 +231,25 @@ export async function fetchCursorEvents(
     const batch = body.usageEventsDisplay ?? [];
     all.push(...batch);
     // A short page is the natural end of data (not an error) — stop cleanly.
-    if (batch.length < pageSize) break;
+    if (batch.length < pageSize) {
+      reachedEnd = true;
+      break;
+    }
   }
-  return all;
+  return reachedEnd ? all : dropBoundaryDay(all);
+}
+
+/**
+ * The page cap stopped us before the end of the history, so the calendar day of
+ * the last fetched event is only partly fetched. Submitting it would overwrite
+ * that day's stored total with a smaller number; dropping it leaves the stored
+ * value in place (days never fetched are simply absent from the payload).
+ */
+function dropBoundaryDay(events: CursorEvent[]): CursorEvent[] {
+  const dayOf = (e: CursorEvent) => localUsageDate(Number(e.timestamp));
+  const boundary = events.length > 0 ? dayOf(events[events.length - 1]) : null;
+  if (!boundary) return events;
+  return events.filter((e) => dayOf(e) !== boundary);
 }
 
 /**
@@ -249,14 +278,12 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
     // endpoint changed) — fall through to the tokscale fallback below.
   }
 
-  // Fallback: the community-maintained `tokscale` CLI, reading its synced Cursor
-  // cache. Resilient to Cursor API changes. It is NOT a bundled dependency (it
-  // pulled in a deprecated, vuln-flagged `glob` via a heavy TUI tree that printed
-  // an npm-deprecation warning on every `npx whoburnedmore`), so this is a no-op
-  // unless the user has installed it globally (`npm i -g tokscale`) and run
-  // `tokscale cursor login` + `sync`. The primary path above needs none of that.
+  // Fallback: the community-maintained `tokscale` CLI (an optional dependency),
+  // reading its locally synced Cursor cache — resilient to Cursor API changes.
+  // A no-op unless the user ran `tokscale cursor login` + `sync` themselves; it
+  // always runs `--offline`, so it never contacts Cursor or anyone else.
   try {
-    const entries = collectCursorViaTokscale();
+    const entries = await collectCursorViaTokscale();
     if (entries.length > 0) return { entries, blocks: [], found: true };
   } catch {
     /* tokscale missing or no data — give up quietly */

@@ -543,6 +543,143 @@ describe("mapCcusageDaily", () => {
     expect(entries[0].costUSD).toBeCloseTo(0.8634);
   });
 
+  it("prices codex tokens that ccusage reported at $0 from the shared table", () => {
+    // Suggested in public PR #26: an older ccusage price snapshot reports real
+    // Codex tokens with a zero day cost. 1M input on gpt-5.3-codex = $1.75.
+    const entries = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-05",
+          costUSD: 0,
+          models: {
+            "gpt-5.3-codex": {
+              inputTokens: 1_000_000,
+              outputTokens: 0,
+              cacheCreationTokens: 0,
+              cacheReadTokens: 0,
+            },
+          },
+        },
+      ],
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].costUSD).toBeCloseTo(1.75, 6);
+  });
+
+  it("keeps a $0 day at $0 for unknown and free models, fills a subscription $0 day", () => {
+    const unknown = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-05",
+          costUSD: 0,
+          models: { "not-a-real-model": { inputTokens: 5_000, outputTokens: 0 } },
+        },
+      ],
+    });
+    expect(unknown[0].costUSD).toBe(0);
+    // OpenCode stores the provider's actual charge: $0 on a paid model is a
+    // subscription-covered run (priced at list), a "-free" model stays free.
+    const opencodeDay = (model: string) =>
+      mapCcusageDaily("opencode", {
+        daily: [
+          {
+            date: "2026-02-05",
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            totalCost: 0,
+            modelsUsed: [model],
+          },
+        ],
+      });
+    expect(opencodeDay("gpt-5.3-codex")[0].costUSD).toBeCloseTo(1.75, 6);
+    expect(opencodeDay("gpt-5.3-codex-free")[0].costUSD).toBe(0);
+  });
+
+  it("raises a Codex cost below the table's list price to list price", () => {
+    // ccusage's bundled price list predates a model or splits a day across
+    // models by tokens: $0.50 for 1M gpt-5.3-codex input is under its $1.75/M.
+    const entries = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-05",
+          costUSD: 0.5,
+          models: { "gpt-5.3-codex": { inputTokens: 1_000_000, outputTokens: 0 } },
+        },
+      ],
+    });
+    expect(entries[0].costUSD).toBeCloseTo(1.75, 6);
+  });
+
+  it("keeps a Codex cost above list price (per-request long-context premiums)", () => {
+    const entries = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-05",
+          costUSD: 3.5,
+          models: { "gpt-5.3-codex": { inputTokens: 1_000_000, outputTokens: 0 } },
+        },
+      ],
+    });
+    expect(entries[0].costUSD).toBeCloseTo(3.5, 6);
+  });
+
+  it("splits a mixed Codex day by each model's price, not its token count", () => {
+    // gpt-5.5 lists at $5/M input, gpt-5-mini at $0.25/M. Equal tokens, so a
+    // token split would hand the mini half of the day's dollars.
+    const entries = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-06",
+          costUSD: 5.25,
+          models: {
+            "gpt-5.5": { inputTokens: 1_000_000, outputTokens: 0 },
+            "gpt-5-mini": { inputTokens: 1_000_000, outputTokens: 0 },
+          },
+        },
+      ],
+    });
+    const big = entries.find((e) => e.model === "gpt-5.5")!;
+    const mini = entries.find((e) => e.model === "gpt-5-mini")!;
+    expect(big.costUSD).toBeCloseTo(5, 6);
+    expect(mini.costUSD).toBeCloseTo(0.25, 6);
+  });
+
+  it("prices a model ccusage's bundle didn't know instead of leaving it at a token share", () => {
+    // ccusage priced only gpt-5-mini ($0.25); gpt-5.5 came back at $0 inside
+    // the day total. The old token split gave each model $0.125.
+    const entries = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-07",
+          costUSD: 0.25,
+          models: {
+            "gpt-5.5": { inputTokens: 1_000_000, outputTokens: 0 },
+            "gpt-5-mini": { inputTokens: 1_000_000, outputTokens: 0 },
+          },
+        },
+      ],
+    });
+    expect(entries.find((e) => e.model === "gpt-5.5")!.costUSD).toBeCloseTo(5, 6);
+    expect(entries.find((e) => e.model === "gpt-5-mini")!.costUSD).toBeCloseTo(0.25, 6);
+  });
+
+  it("scales list prices by the day's premium when ccusage priced the day higher", () => {
+    const entries = mapCcusageDaily("codex", {
+      daily: [
+        {
+          date: "2026-02-08",
+          costUSD: 10.5, // 2x list (e.g. every request above the 272k tier)
+          models: {
+            "gpt-5.5": { inputTokens: 1_000_000, outputTokens: 0 },
+            "gpt-5-mini": { inputTokens: 1_000_000, outputTokens: 0 },
+          },
+        },
+      ],
+    });
+    expect(entries.find((e) => e.model === "gpt-5.5")!.costUSD).toBeCloseTo(10, 6);
+    expect(entries.find((e) => e.model === "gpt-5-mini")!.costUSD).toBeCloseTo(0.5, 6);
+  });
+
   it("splits day-level cost across the models map proportionally to tokens", () => {
     const entries = mapCcusageDaily("codex", {
       daily: [

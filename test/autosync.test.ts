@@ -116,6 +116,11 @@ describe("buildLaunchdPlist", () => {
 });
 
 describe("syncEnv (identity/endpoint env propagation)", () => {
+  it("forwards a shell TZ so background days and caches match foreground runs", () => {
+    const pairs = syncEnv({ npmPath: "/opt/homebrew/bin/npm", env: { TZ: "Asia/Tokyo" } });
+    expect(pairs).toContainEqual(["TZ", "Asia/Tokyo"]);
+  });
+
   it("always exports PATH first", () => {
     const pairs = syncEnv({ npmPath: "/opt/homebrew/bin/npm", env: {} });
     expect(pairs[0][0]).toBe("PATH");
@@ -133,9 +138,11 @@ describe("syncEnv (identity/endpoint env propagation)", () => {
         WHOBURNEDMORE_CONFIG_DIR: "/home/u/.wbm",
         WHOBURNEDMORE_API: "https://api.example.com",
         CLAUDE_CONFIG_DIR: "/home/u/.claude-alt",
+        DEVIN_SESSIONS_DIR: "/net/devin",
       },
     });
     const map = Object.fromEntries(pairs);
+    expect(map.DEVIN_SESSIONS_DIR).toBe("/net/devin");
     expect(map.WHOBURNEDMORE_CONFIG_DIR).toBe("/home/u/.wbm");
     expect(map.WHOBURNEDMORE_API).toBe("https://api.example.com");
     expect(map.CLAUDE_CONFIG_DIR).toBe("/home/u/.claude-alt");

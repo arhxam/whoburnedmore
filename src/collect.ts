@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -10,10 +12,12 @@ import type {
   CodexReplayPriorRow,
   CodexReplayPriorScope,
   DailyUsageEntry,
+  PricingTokenCounts,
   SessionEntry,
   SkillStat,
   ToolStat,
 } from "./shared.js";
+import { AMP_TOOL, collectAmp } from "./amp.js";
 import { collectAttribution } from "./attribution.js";
 import { collectContinue } from "./continue.js";
 import { collectCursor } from "./cursor.js";
@@ -24,9 +28,17 @@ import {
   type NativeCollectResult,
 } from "./native/claude.js";
 import { collectCodexNative } from "./native/codex.js";
+import { collectDevinNative, DEVIN_TOOL } from "./native/devin.js";
 import { plausibleUsageDate } from "./native/usage-date.js";
 import { collectVscodeAgent, VSCODE_AGENTS } from "./native/vscode-agents.js";
+import { collectTokscaleExtras } from "./tokscale.js";
 import { loadLivePricing } from "./pricing-live.js";
+import {
+  estimateCostUSD,
+  floorCostAtListPrice,
+  resolveModelPrice,
+  tableCostUSD,
+} from "./pricing.js";
 import {
   loadProvenanceStore,
   provenanceStorePath,
@@ -122,6 +134,11 @@ export const SOURCES = [
   "hermes",
   "pi",
   "codebuff",
+  // Read by ccusage >= 20.0.29 (Antigravity's conversations/*.db ledgers,
+  // Grok Build CLI's sessions/**/updates.jsonl, ZCode's cli/db/db.sqlite).
+  "antigravity",
+  "grok",
+  "zcode",
 ] as const;
 
 function norm(n: unknown): number {
@@ -132,6 +149,111 @@ function norm(n: unknown): number {
 function normCost(n: unknown): number {
   const v = Number(n);
   return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+/**
+ * Sources whose ccusage cost is derived from a token price table rather than
+ * read from the agent's own billing record. When that table predates a model,
+ * ccusage reports real tokens at $0; our shared table (refreshed from LiteLLM
+ * each run) may already know the model, and for these a family-tier guess is
+ * used as a last resort. Sources such as OpenCode record the provider's
+ * actual charge: theirs is only filled when it is $0 (see repriceCcusageCost).
+ */
+const PRICE_TABLE_COST_SOURCES: ReadonlySet<string> = new Set(["claude", "codex"]);
+
+/**
+ * Correct a ccusage cost with the CLI's freshly loaded price table. ccusage
+ * runs `--offline` with the price list bundled in its release, so a model newer
+ * than that bundle comes back as $0 (or, inside a mixed Codex day, as a token-
+ * share of the other models' cost). For price-table sources (Claude, Codex)
+ * the cost is raised to at least the table's list price for the tokens; a
+ * HIGHER ccusage cost is kept, because ccusage prices each request and can
+ * apply long-context premiums a daily total can't. Other sources keep their
+ * recorded cost (it may be the provider's real, possibly free, charge).
+ */
+export function repriceCcusageCost(
+  tool: string,
+  model: string,
+  tokens: PricingTokenCounts,
+  ccusageCostUSD: number,
+): number {
+  const known = model.length > 0 && model !== "unknown";
+  if (!known) return ccusageCostUSD > 0 ? ccusageCostUSD : 0;
+  if (!PRICE_TABLE_COST_SOURCES.has(tool)) {
+    // Agents that record their own charge write $0 for a run their ChatGPT /
+    // Claude / Copilot subscription covered (Hermes "included", OpenCode, Pi
+    // on an OAuth plan). Fill only that $0 from the table (strict lookup, no
+    // guess; free models stay free) — the same rule the server applies.
+    return floorCostAtListPrice(tool, model, tokens, ccusageCostUSD);
+  }
+  const floored = floorCostAtListPrice(tool, model, tokens, ccusageCostUSD);
+  if (floored > 0) return floored;
+  // Not in the table: keep the old family-tier estimate for a $0 cost.
+  return resolveModelPrice(model) ? estimateCostUSD(model, tokens) : 0;
+}
+
+/**
+ * Strip ccusage's optional `[store] ` display prefix (e.g. `"[pi] gpt-6-astra"`
+ * → `"gpt-6-astra"`) so model names match pricing lookups and pass wire label
+ * sanitization instead of being pseudonymized as opaque hashes.
+ */
+export function normalizeCcusageModelName(raw: unknown): string {
+  if (typeof raw !== "string") return "unknown";
+  const cleaned = raw.trim().replace(/^\[[^\]]+\]\s+/, "").trim();
+  return cleaned || "unknown";
+}
+
+/**
+ * Split a day-level cost (Codex: ccusage reports per-model tokens but only a
+ * day total) across models by what each model's tokens COST, not by token
+ * count. A token-count split hands a cheap model the expensive model's dollars
+ * (gpt-*-luna came out ~5x over list price, gpt-*-astra ~4x under).
+ *
+ * Models the price table knows get their list price scaled by the day's
+ * premium (cost ÷ Σ list price, when ccusage's per-request tiers made the day
+ * dearer); models it doesn't know share the remainder by tokens. When the
+ * table knows nothing, this is the old token split.
+ */
+export function splitDayCostByPrice<
+  T extends {
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheCreationTokens: number;
+    cacheReadTokens: number;
+  },
+>(parts: T[], dayCost: number, tokenSum: number): Array<T & { costUSD: number }> {
+  const tokensOf = (c: T) =>
+    c.inputTokens + c.outputTokens + c.cacheCreationTokens + c.cacheReadTokens;
+  const list = parts.map((c) =>
+    c.model && c.model !== "unknown" ? tableCostUSD(c.model, c) : null,
+  );
+  const knownList = list.reduce<number>((s, v) => s + (v ?? 0), 0);
+  if (knownList <= 0) {
+    return parts.map((c) => ({
+      ...c,
+      costUSD: tokenSum > 0 ? (dayCost * tokensOf(c)) / tokenSum : 0,
+    }));
+  }
+  const unknownTokens = parts.reduce(
+    (s, c, i) => s + (list[i] === null ? tokensOf(c) : 0),
+    0,
+  );
+  // Unknown models keep their token share of the day; known models split the
+  // rest in proportion to list price (never below list price — repricing
+  // floors them afterwards anyway).
+  const unknownCost = tokenSum > 0 ? (dayCost * unknownTokens) / tokenSum : 0;
+  const premium = Math.max(1, Math.max(0, dayCost - unknownCost) / knownList);
+  return parts.map((c, i) => {
+    const l = list[i];
+    const costUSD =
+      l === null
+        ? unknownTokens > 0
+          ? (unknownCost * tokensOf(c)) / unknownTokens
+          : 0
+        : l * premium;
+    return { ...c, costUSD: Number(costUSD.toFixed(6)) };
+  });
 }
 
 /**
@@ -171,7 +293,7 @@ export function mapCcusageDaily(
     }>;
     if (breakdowns.length > 0) {
       candidates = breakdowns.map((b) => ({
-        model: typeof b.modelName === "string" ? b.modelName : "unknown",
+        model: normalizeCcusageModelName(b.modelName),
         inputTokens: norm(b.inputTokens),
         outputTokens: norm(b.outputTokens),
         cacheCreationTokens: norm(b.cacheCreationTokens),
@@ -182,7 +304,7 @@ export function mapCcusageDaily(
       // Codex-style: per-model tokens with only a day-level cost.
       // Attribute the cost proportionally to each model's tokens.
       const partial = Object.entries(modelsMap).map(([model, m]) => ({
-        model,
+        model: normalizeCcusageModelName(model),
         inputTokens: norm(m.inputTokens),
         outputTokens: norm(m.outputTokens),
         cacheCreationTokens: norm(m.cacheCreationTokens),
@@ -193,14 +315,7 @@ export function mapCcusageDaily(
           s + c.inputTokens + c.outputTokens + c.cacheCreationTokens + c.cacheReadTokens,
         0,
       );
-      candidates = partial.map((c) => {
-        const tokens =
-          c.inputTokens + c.outputTokens + c.cacheCreationTokens + c.cacheReadTokens;
-        return {
-          ...c,
-          costUSD: tokenSum > 0 ? (dayCost * tokens) / tokenSum : 0,
-        };
-      });
+      candidates = splitDayCostByPrice(partial, dayCost, tokenSum);
     } else {
       // Sources like droid and opencode report only day-level tokens plus a
       // `modelsUsed` list — there is no per-model breakdown to split the tokens
@@ -214,7 +329,7 @@ export function mapCcusageDaily(
         : [];
       candidates = [
         {
-          model: modelsUsed.length === 1 ? modelsUsed[0] : "unknown",
+          model: modelsUsed.length === 1 ? normalizeCcusageModelName(modelsUsed[0]) : "unknown",
           inputTokens: norm(day.inputTokens),
           outputTokens: norm(day.outputTokens),
           cacheCreationTokens: norm(day.cacheCreationTokens),
@@ -230,9 +345,10 @@ export function mapCcusageDaily(
         c.outputTokens +
         c.cacheCreationTokens +
         c.cacheReadTokens;
-      if (tokens === 0 && c.costUSD === 0) continue;
+      const costUSD = repriceCcusageCost(tool, c.model, c, c.costUSD);
+      if (tokens === 0 && costUSD === 0) continue;
       // CLI-collected usage from local ccusage logs: origin "cli", unverified.
-      entries.push({ date, tool, ...c, origin: "cli", verified: false });
+      entries.push({ date, tool, ...c, costUSD, origin: "cli", verified: false });
     }
   }
   return entries;
@@ -270,7 +386,17 @@ export function mapCcusageSessions(json: unknown): SessionEntry[] {
       outputTokens,
       cacheCreationTokens,
       cacheReadTokens,
-      costUSD: normCost(s.totalCost ?? s.costUSD),
+      // A single-model session can be re-priced exactly; a mixed-model one has
+      // no per-model token split, so it keeps ccusage's own total.
+      costUSD:
+        models.length === 1
+          ? repriceCcusageCost(
+              typeof s.agent === "string" ? s.agent : "unknown",
+              models[0],
+              { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens },
+              normCost(s.totalCost ?? s.costUSD),
+            )
+          : normCost(s.totalCost ?? s.costUSD),
       lastActivity:
         typeof meta.lastActivity === "string"
           ? meta.lastActivity
@@ -330,6 +456,9 @@ export interface CollectResult {
   agent: AgentStat;
   /** True when transcript scanning finished within its time budget (full snapshot). */
   attributionComplete: boolean;
+  /** Claude Code transcripts skipped because read access was denied (local paths;
+   *  shown in the terminal only, never submitted). */
+  unreadableClaudeFiles?: string[];
 }
 
 export function codexReplayTombstoneDates(
@@ -457,6 +586,10 @@ export function dedupeDaily(entries: DailyUsageEntry[]): DailyUsageEntry[] {
     prev.outputTokens += e.outputTokens;
     prev.cacheCreationTokens += e.cacheCreationTokens;
     prev.cacheReadTokens += e.cacheReadTokens;
+    if (e.cacheCreation1hTokens !== undefined || prev.cacheCreation1hTokens !== undefined) {
+      prev.cacheCreation1hTokens =
+        (prev.cacheCreation1hTokens ?? 0) + (e.cacheCreation1hTokens ?? 0);
+    }
     prev.costUSD = Number((prev.costUSD + e.costUSD).toFixed(6));
     prev.verified = prev.verified && e.verified;
     // Sum the request-id fingerprint too (only present on native-reader rows);
@@ -600,23 +733,36 @@ export function isRetryableCcusageFailure(err: unknown): boolean {
   return e.signal != null || typeof e.code === "string";
 }
 
+/**
+ * Environment for every ccusage child. ccusage >= 20.1 sends a once-a-day usage
+ * ping unless told not to. `--offline` disables it, but the "nothing leaves
+ * your machine except daily totals to whoburnedmore" promise should not hinge on
+ * one flag staying wired across a future bump, so opt out explicitly as well.
+ */
+export function ccusageChildEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...env, DO_NOT_TRACK: "1" };
+}
+
 async function runCcusageOnce(
   cmd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
   timeoutMs: number = CCUSAGE_TIMEOUT_MS,
+  maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
 ): Promise<{ json: unknown | null; transient: boolean }> {
   try {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: "utf8",
       windowsHide: true,
-      maxBuffer: CCUSAGE_MAX_BUFFER_BYTES,
+      maxBuffer,
       // A single source shouldn't be able to hang the whole run: a hung source
       // gets killed and (if transient) retried once below rather than stalling
       // everything for minutes. The claude/codex fallback passes a longer cap —
       // see CCUSAGE_FALLBACK_TIMEOUT_MS.
       timeout: timeoutMs,
-      ...(env ? { env } : {}),
+      env: ccusageChildEnv(env),
     });
     if (!stdout) return { json: null, transient: false };
     try {
@@ -634,12 +780,140 @@ async function runCcusage(
   args: string[],
   env?: NodeJS.ProcessEnv,
   timeoutMs: number = CCUSAGE_TIMEOUT_MS,
+  maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
 ): Promise<unknown | null> {
-  const first = await runCcusageOnce(cmd, args, env, timeoutMs);
+  const first = await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer);
   if (first.json !== null || !first.transient) return first.json;
   // One retry on a transient failure so a flaky source stays in the report
   // run-to-run (data consistency) rather than dropping out intermittently.
-  return (await runCcusageOnce(cmd, args, env, timeoutMs)).json;
+  return (await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer)).json;
+}
+
+/**
+ * Buffer for a per-session Hermes report: ~560 bytes per session, so 32 MB
+ * overflowed at ~60k sessions (long-running gateway/cron profiles).
+ */
+const HERMES_SESSION_MAX_BUFFER_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Every Hermes Agent home on this machine. Hermes keeps one `state.db` per
+ * profile: the default home (`$HERMES_HOME`, else `~/.hermes`) and each named
+ * profile under `<root>/profiles/<name>/` (`hermes -p <name>`, gateway bots,
+ * cron agents). ccusage reads only the one home it is pointed at, so usage in
+ * named profiles was silently missing. A HERMES_HOME that is itself a profile
+ * dir (`<root>/profiles/<name>`) widens to its root, so every profile is read
+ * once whichever one the shell happens to have active.
+ */
+export function hermesHomes(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string[] {
+  const configured = env.HERMES_HOME?.trim() || join(home, ".hermes");
+  let root = configured;
+  if (basename(dirname(root)) === "profiles") root = dirname(dirname(root));
+  const homes = [root];
+  let names: string[] = [];
+  try {
+    names = readdirSync(join(root, "profiles"));
+  } catch {
+    // profiles/ unreadable (e.g. a shared server's 0711 dir): still read the
+    // profile HERMES_HOME names directly.
+    if (configured !== root) homes.push(configured);
+    return homes;
+  }
+  for (const name of names.sort()) {
+    if (name.startsWith(".")) continue; // profiles/.deleted tombstones
+    const dir = join(root, "profiles", name);
+    if (existsSync(join(dir, "state.db"))) homes.push(dir);
+  }
+  return homes;
+}
+
+/**
+ * One Hermes home's ccusage reports: null when the daily read failed;
+ * `sessions` null when only the session-id read failed (no dedupe possible).
+ */
+export type HermesHomeRead = { daily: unknown; sessions: unknown | null } | null;
+
+/**
+ * Merge per-profile Hermes reads into one source's daily entries.
+ *
+ * - Any failed read drops Hermes from this sync (returns null): a partial sum
+ *   would overwrite the stored days inside the resubmit window with a smaller
+ *   number, and the next full sync would look like a restated history.
+ * - A home whose session ids overlap one already read is skipped. Older Hermes
+ *   builds' `profile create --clone-all` copied state.db verbatim, and a
+ *   profile dir can be a symlink; reading such a copy would count every shared
+ *   session twice (the daily report carries no session ids to dedupe by).
+ * - A home whose session-id read failed (only its daily read worked) is still
+ *   counted: a huge profile must not make Hermes vanish from every sync, and a
+ *   verbatim clone is rare (the realpath check already catches symlinks).
+ */
+export function mergeHermesReads(
+  reads: readonly HermesHomeRead[],
+  now: number = Date.now(),
+): DailyUsageEntry[] | null {
+  const seen = new Set<string>();
+  const out: DailyUsageEntry[] = [];
+  for (const read of reads) {
+    if (read === null) return null;
+    if (read.sessions === null) {
+      out.push(...mapCcusageDaily("hermes", read.daily, now));
+      continue;
+    }
+    const list = (read.sessions as { sessions?: unknown } | null)?.sessions;
+    const ids = (Array.isArray(list) ? list : [])
+      .map((s) => (s as { sessionId?: unknown } | null)?.sessionId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (ids.some((id) => seen.has(id))) continue;
+    for (const id of ids) seen.add(id);
+    out.push(...mapCcusageDaily("hermes", read.daily, now));
+  }
+  return out;
+}
+
+/**
+ * Read every Hermes home (default + named profiles). With a single home this
+ * is the plain `ccusage hermes daily` probe; with profiles, each home's
+ * session ids are read too so copied databases are never double counted.
+ */
+async function collectHermesHomes(
+  cmd: string,
+  prefixArgs: string[],
+): Promise<DailyUsageEntry[]> {
+  const report = (kind: string) => [...prefixArgs, "hermes", kind, "--json", "--offline"];
+  const homes = hermesHomes();
+  const envFor = (dir: string) => ({ ...process.env, HERMES_HOME: dir });
+  if (homes.length === 1) {
+    const json = await runCcusage(cmd, report("daily"), envFor(homes[0]!));
+    return json ? mapCcusageDaily("hermes", json) : [];
+  }
+  const reads: HermesHomeRead[] = [];
+  const realDbs = new Set<string>();
+  for (const dir of homes) {
+    let realDb: string;
+    try {
+      realDb = realpathSync(join(dir, "state.db"));
+    } catch {
+      continue; // no state.db in this home (e.g. only profiles are used)
+    }
+    if (realDbs.has(realDb)) continue;
+    realDbs.add(realDb);
+    const daily = await runCcusage(cmd, report("daily"), envFor(dir));
+    if (!daily) {
+      reads.push(null);
+      continue;
+    }
+    const sessions = await runCcusage(
+      cmd,
+      report("session"),
+      envFor(dir),
+      CCUSAGE_AGGREGATE_TIMEOUT_MS,
+      HERMES_SESSION_MAX_BUFFER_BYTES,
+    );
+    reads.push({ daily, sessions });
+  }
+  return mergeHermesReads(reads) ?? [];
 }
 
 /**
@@ -651,10 +925,50 @@ export type ProgressFn = (done: number, total: number, label: string) => void;
 
 /**
  * Total number of collection stages: the ccusage sources, plus the fixed extra
- * ticking tasks — sessions, blocks, cursor, attribution (4), and the native
- * non-ccusage readers cline, roo, continue (VSCODE_AGENTS.length + 1).
+ * ticking tasks — sessions, blocks, cursor, attribution (4), the native
+ * non-ccusage readers cline, roo, continue, devin (VSCODE_AGENTS.length + 2),
+ * the tokscale pass (1), and modern Amp CLI/Orbs (1).
  */
-export const COLLECT_STAGES = SOURCES.length + 4 + VSCODE_AGENTS.length + 1;
+export const COLLECT_STAGES = SOURCES.length + 4 + VSCODE_AGENTS.length + 2 + 1 + 1;
+
+/**
+ * Modern Amp stores both local threads and cloud Orbs server-side (`amp usage`),
+ * whereas `ccusage amp` only reads legacy `~/.local/share/amp/threads/*.json`.
+ * Prefer the Amp CLI/cache collector whenever it finds usage so the two stores
+ * never double-count; keep `ccusage amp` as fallback for legacy offline installs.
+ */
+export function selectAmpEntries(
+  ampCli: { found: boolean; entries: DailyUsageEntry[] },
+  ccusageAmpEntries: DailyUsageEntry[],
+): DailyUsageEntry[] {
+  if (ampCli.found && ampCli.entries.length > 0) return ampCli.entries;
+  return ccusageAmpEntries;
+}
+
+/**
+ * Devin has two local stores: the default `sessions.db` (SQLite, read by
+ * tokscale) and the opt-in `session_store: "files"` per-session `log.jsonl`
+ * files (our native reader). Switching to files imports the SQLite sessions,
+ * so the same session can exist in both, and the two can't be de-duplicated
+ * against each other here. Exactly ONE store is used: the native reader
+ * whenever it finds any session log — even if it timed out, because then
+ * sending nothing keeps the server's last good day rather than overwriting it
+ * with an undercount — and tokscale's SQLite rows on machines with no logs.
+ */
+export function selectDevinEntries(
+  native: Pick<NativeCollectResult, "found" | "timedOut" | "entries">,
+  tokscaleEntries: DailyUsageEntry[],
+): { native: DailyUsageEntry[]; tokscale: DailyUsageEntry[] } {
+  // A reader that threw reports found:false + timedOut:true; it may well have
+  // had logs, so treat it as found (send nothing) rather than as "no logs".
+  if (native.found || native.timedOut === true) {
+    return {
+      native: native.timedOut ? [] : native.entries,
+      tokscale: tokscaleEntries.filter((e) => e.tool !== DEVIN_TOOL),
+    };
+  }
+  return { native: [], tokscale: tokscaleEntries };
+}
 
 /**
  * A run is AUTHORITATIVE — safe to lower a stored requestCount fingerprint —
@@ -736,28 +1050,28 @@ export async function collectAll(
         tick();
         return { source, mapped: [] as DailyUsageEntry[] };
       }
-      const json = await runCcusage(cmd, [
-        ...prefixArgs,
-        source,
-        "daily",
-        "--json",
-        "--offline",
-      ]);
+      const args = [...prefixArgs, source, "daily", "--json", "--offline"];
+      if (source === "hermes") {
+        // One ccusage pass per Hermes profile; distinct stores, so rows that
+        // share (date, model) are summed by dedupeDaily.
+        const mapped = await collectHermesHomes(cmd, prefixArgs);
+        tick();
+        return { source, mapped };
+      }
+      const json = await runCcusage(cmd, args);
       tick();
       return { source, mapped: json ? mapCcusageDaily(source, json) : [] };
     },
   );
 
-  // Richer rollups, gathered once across all agents (ccusage aggregates them):
-  // sessions power "most expensive conversations", blocks power "peak hours".
-  const sessionTask = runCcusage(
-    cmd,
-    [...prefixArgs, "session", "--json", "--offline"],
-    undefined,
-    CCUSAGE_AGGREGATE_TIMEOUT_MS,
-  ).then((json) => {
+  // Conversation-level rows are never uploaded (identifiers stay on this
+  // machine and the server no longer returns them), so the all-agent
+  // `ccusage session` pass — which re-reads every transcript, up to 180s per
+  // run — is skipped. Its stage still ticks so the progress bar stays calibrated.
+  // Blocks power "peak hours".
+  const sessionTask = Promise.resolve().then(() => {
     tick();
-    return json ? mapCcusageSessions(json) : [];
+    return [] as SessionEntry[];
   });
   const blockTask = runCcusage(
     cmd,
@@ -786,16 +1100,52 @@ export async function collectAll(
   // and Continue.dev. Best effort like cursor: a no-op (found:false) when the
   // agent isn't installed, and they emit the same anti-fraud requestCount the
   // other native readers do.
-  const vscodeTasks = VSCODE_AGENTS.map((a) =>
-    collectVscodeAgent({ tool: a.tool, extIds: a.extIds }).then((r) => {
-      tick();
-      return { tool: a.tool, result: r };
-    }),
-  );
-  const continueTask = collectContinue().then((r) => {
-    tick();
-    return r;
+  // A throw from one of these must not reject the Promise.all below (that
+  // failed the WHOLE sync, so no tool's usage was submitted). Treat it like a
+  // bailed scan: no rows from that reader, and a non-authoritative run.
+  const bailed = (): NativeCollectResult => ({
+    entries: [],
+    found: false,
+    filesScanned: 0,
+    timedOut: true,
   });
+  const vscodeTasks = VSCODE_AGENTS.map((a) =>
+    collectVscodeAgent({ tool: a.tool, extIds: a.extIds })
+      .catch(bailed)
+      .then((r) => {
+        tick();
+        return { tool: a.tool, result: r };
+      }),
+  );
+  const continueTask = collectContinue()
+    .catch(bailed)
+    .then((r) => {
+      tick();
+      return r;
+    });
+  // Agents only tokscale can read (Devin, Zed, Kiro, Crush, Augment, Junie, …):
+  // one offline `tokscale graph` pass restricted to clients no other reader
+  // covers. Best effort — a no-op when tokscale isn't installed for this
+  // platform, and a failure or timeout contributes nothing.
+  const devinTask = collectDevinNative()
+    .catch(bailed)
+    .then((r) => {
+      tick();
+      return r;
+    });
+  const tokscaleTask = collectTokscaleExtras()
+    .catch(() => ({ entries: [] as DailyUsageEntry[], ran: false, timedOut: false }))
+    .then((r) => {
+      tick();
+      return r;
+    });
+  // Modern Amp (local threads + cloud Orbs) via cached `amp usage --details`.
+  const ampTask = collectAmp({ offline: opts?.offline })
+    .catch(() => ({ entries: [] as DailyUsageEntry[], found: false }))
+    .then((r) => {
+      tick();
+      return r;
+    });
 
   const [
     sourceResults,
@@ -807,6 +1157,9 @@ export async function collectAll(
     nativeCodex,
     vscodeResults,
     continueResult,
+    devinResult,
+    tokscaleExtras,
+    ampResult,
   ] = await Promise.all([
     sourceTasks,
     sessionTask,
@@ -817,6 +1170,9 @@ export async function collectAll(
     nativeCodexTask,
     Promise.all(vscodeTasks),
     continueTask,
+    devinTask,
+    tokscaleTask,
+    ampTask,
   ]);
 
   const native = { claude: nativeClaude, codex: nativeCodex };
@@ -851,7 +1207,10 @@ export async function collectAll(
   // Claude prefers native, Codex prefers replay-aware ccusage, and every other
   // source keeps ccusage's mapped entries (see selectSourceEntries).
   for (const { source, mapped } of sourceResults) {
-    const chosen = selectSourceEntries(source, fallbacks.get(source) ?? mapped, native);
+    const chosen =
+      source === AMP_TOOL
+        ? selectAmpEntries(ampResult, mapped)
+        : selectSourceEntries(source, fallbacks.get(source) ?? mapped, native);
     if (chosen.length > 0) {
       entries.push(...chosen);
       toolsFound.push(source);
@@ -860,7 +1219,9 @@ export async function collectAll(
   if (cursor.found) {
     entries.push(...cursor.entries);
     blocks.push(...cursor.blocks);
-    toolsFound.push("cursor");
+    // One Cursor sign-in can carry two products: Cursor itself and Grok Bot
+    // (tool "grokbot", split by model id in mapCursorEvents).
+    for (const tool of new Set(cursor.entries.map((e) => e.tool))) toolsFound.push(tool);
   }
   // Cline / Roo (VS Code globalStorage tasks) and Continue.dev — additive; each
   // no-ops when its agent isn't present.
@@ -873,6 +1234,16 @@ export async function collectAll(
   if (continueResult.found && continueResult.entries.length > 0) {
     entries.push(...continueResult.entries);
     toolsFound.push("continue");
+  }
+  const devin = selectDevinEntries(devinResult, tokscaleExtras.entries);
+  if (devin.native.length > 0) {
+    entries.push(...devin.native);
+    toolsFound.push(DEVIN_TOOL);
+  }
+  if (devin.tokscale.length > 0) {
+    entries.push(...devin.tokscale);
+    for (const tool of new Set(devin.tokscale.map((e) => e.tool)))
+      if (!toolsFound.includes(tool)) toolsFound.push(tool);
   }
 
   const { tools, skills, agent, sessionMessages, complete } = attribution;
@@ -905,6 +1276,7 @@ export async function collectAll(
     nativeCodex,
     ...vscodeResults.map(({ result }) => result),
     continueResult,
+    devinResult,
   );
   const storePath = provenanceStorePath();
   const reconciled = reconcileProvenance(
@@ -953,5 +1325,8 @@ export async function collectAll(
     skills: sanitizeSkillStats(skills),
     agent: sanitizeAgentStat(reconciled.agent),
     attributionComplete: complete,
+    ...(nativeClaude.permissionDenied
+      ? { unreadableClaudeFiles: nativeClaude.permissionDenied }
+      : {}),
   };
 }

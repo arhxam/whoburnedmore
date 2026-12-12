@@ -51,6 +51,13 @@ export interface ParsedRequest {
   outputTokens: number;
   cacheCreationTokens: number;
   cacheReadTokens: number;
+  /**
+   * The part of `cacheCreationTokens` written at the 1-hour cache TTL
+   * (`usage.cache_creation.ephemeral_1h_input_tokens`). Claude Code writes
+   * nearly all of its cache at 1h, which bills at 2x input instead of the
+   * 5-minute TTL's 1.25x, so pricing every write at the 5m rate under-counts.
+   */
+  cacheCreation1hTokens: number;
 }
 
 function num(n: unknown): number {
@@ -91,6 +98,8 @@ export function parseClaudeLine(raw: string): ParsedRequest | null {
   } catch {
     return null;
   }
+  // Valid JSON is not necessarily an object (a literal `null` line would throw below).
+  if (!obj || typeof obj !== "object") return null;
   const message = obj.message as Record<string, unknown> | undefined;
   if (!message || typeof message !== "object") return null;
   const usage = message.usage as Record<string, unknown> | undefined;
@@ -123,7 +132,16 @@ export function parseClaudeLine(raw: string): ParsedRequest | null {
     outputTokens: num(usage.output_tokens),
     cacheCreationTokens: num(usage.cache_creation_input_tokens),
     cacheReadTokens: num(usage.cache_read_input_tokens),
+    cacheCreation1hTokens: oneHourCacheWrites(usage),
   };
+}
+
+/** 1h-TTL cache writes from `usage.cache_creation`, never above the total. */
+function oneHourCacheWrites(usage: Record<string, unknown>): number {
+  const total = num(usage.cache_creation_input_tokens);
+  const breakdown = usage.cache_creation as Record<string, unknown> | undefined;
+  if (!breakdown || typeof breakdown !== "object") return 0;
+  return Math.min(total, num(breakdown.ephemeral_1h_input_tokens));
 }
 
 /** The running dedup state: the maximal-token request per (message.id,requestId). */
@@ -178,6 +196,7 @@ export function finalizeClaudeEntries(acc: ClaudeAccumulator): DailyUsageEntry[]
     outputTokens: number;
     cacheCreationTokens: number;
     cacheReadTokens: number;
+    cacheCreation1hTokens: number;
     requestCount: number;
   }
   const byDayModel = new Map<string, Bucket>();
@@ -192,6 +211,7 @@ export function finalizeClaudeEntries(acc: ClaudeAccumulator): DailyUsageEntry[]
         outputTokens: 0,
         cacheCreationTokens: 0,
         cacheReadTokens: 0,
+        cacheCreation1hTokens: 0,
         requestCount: 0,
       };
       byDayModel.set(k, b);
@@ -200,6 +220,7 @@ export function finalizeClaudeEntries(acc: ClaudeAccumulator): DailyUsageEntry[]
     b.outputTokens += r.outputTokens;
     b.cacheCreationTokens += r.cacheCreationTokens;
     b.cacheReadTokens += r.cacheReadTokens;
+    b.cacheCreation1hTokens += r.cacheCreation1hTokens;
     // Only real provider ids count toward the fingerprint — a synthetic-keyed
     // line (no ids) is NOT evidence of a real request.
     if (r.hasRealId) b.requestCount += 1;
@@ -218,6 +239,9 @@ export function finalizeClaudeEntries(acc: ClaudeAccumulator): DailyUsageEntry[]
       outputTokens: b.outputTokens,
       cacheCreationTokens: b.cacheCreationTokens,
       cacheReadTokens: b.cacheReadTokens,
+      ...(b.cacheCreation1hTokens > 0
+        ? { cacheCreation1hTokens: b.cacheCreation1hTokens }
+        : {}),
       costUSD: estimateCostUSD(b.model, b),
       origin: "cli",
       verified: false,
@@ -288,6 +312,8 @@ export interface NativeCollectResult {
   filesScanned: number;
   /** True when the read abandoned early on its time budget (caller should fall back). */
   timedOut?: boolean;
+  /** Transcripts the OS refused to let us read; their usage is not included. */
+  permissionDenied?: string[];
 }
 
 /**
@@ -304,13 +330,15 @@ export interface NativeCollectResult {
 export const NATIVE_READ_BUDGET_MS = 45_000;
 
 /** Bump when parse/dedup semantics change — invalidates the per-file cache. */
-export const CLAUDE_CACHE_VERSION = 3;
+// v4: rows carry the 1h-TTL cache-write count (priced at the 1h rate).
+export const CLAUDE_CACHE_VERSION = 4;
 
 /**
  * Compact per-file cache row: [key, hasRealId, date, model, in, out, cacheCreate,
- * cacheRead]. Tuples (not objects) keep the on-disk cache several times smaller.
+ * cacheRead, cacheCreate1h]. Tuples (not objects) keep the on-disk cache several
+ * times smaller.
  */
-type CachedRequest = [string, 0 | 1, string, string, number, number, number, number];
+type CachedRequest = [string, 0 | 1, string, string, number, number, number, number, number?];
 
 function toCached(r: ParsedRequest): CachedRequest {
   return [
@@ -322,6 +350,7 @@ function toCached(r: ParsedRequest): CachedRequest {
     r.outputTokens,
     r.cacheCreationTokens,
     r.cacheReadTokens,
+    r.cacheCreation1hTokens,
   ];
 }
 
@@ -336,6 +365,7 @@ function fromCached(t: CachedRequest): ParsedRequest {
     outputTokens: t[5],
     cacheCreationTokens: t[6],
     cacheReadTokens: t[7],
+    cacheCreation1hTokens: Math.min(t[6], Number(t[8]) || 0),
   };
 }
 
@@ -440,6 +470,11 @@ export async function collectClaudeNative(
     entries: finalizeClaudeEntries(acc),
     found: true,
     filesScanned: res.filesRead,
+    // Skipped files mean this scan is partial: keep its rows, but flag it the
+    // way a timeout is flagged so request fingerprints are never lowered.
+    ...(res.permissionDenied
+      ? { timedOut: true, permissionDenied: res.permissionDenied }
+      : {}),
   };
 }
 
@@ -465,6 +500,7 @@ export async function collectClaudeRequests(
   const deadline = now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS);
   const acc: ClaudeAccumulator = new Map();
   const onLine = boundedLineAccumulator(acc, opts.maxRequestBytes);
+  let skipped = false;
   for (const f of files) {
     if (now() > deadline) {
       return { requests: [], found: false, timedOut: true };
@@ -474,10 +510,16 @@ export async function collectClaudeRequests(
       deadline,
       now,
     });
+    if (!read.ok && read.reason === "permission-denied") {
+      // Denied at open, so no partial lines were consumed. Keep verifying the
+      // rest (as the usage read does) but flag the upload as incomplete.
+      skipped = true;
+      continue;
+    }
     if (!read.ok) {
       // Never expose a partial verification skeleton as complete.
       return { requests: [], found: false, timedOut: true };
     }
   }
-  return { requests: [...acc.values()], found: true };
+  return { requests: [...acc.values()], found: true, ...(skipped ? { timedOut: true } : {}) };
 }
