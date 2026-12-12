@@ -12,6 +12,7 @@ import {
   needsDeviceBind,
   recordDeviceBound,
   recordSync,
+  recordSyncFailure,
   recordLaunchNotificationDelivered,
   saveAuth,
   saveConfig,
@@ -116,6 +117,15 @@ describe("config", () => {
       anonKey: "k".repeat(64),
       lastSyncAt: 1234567890,
     });
+  });
+
+  it("keeps the last success on failure and clears the warning on recovery", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wbm-test-"));
+    recordSync(dir, 100);
+    recordSyncFailure(dir, 200);
+    expect(loadConfig(dir)).toEqual({ lastSyncAt: 100, lastSyncFailedAt: 200 });
+    recordSync(dir, 300);
+    expect(loadConfig(dir)).toEqual({ lastSyncAt: 300 });
   });
 
   it("records launch notification delivery while preserving sync state", () => {

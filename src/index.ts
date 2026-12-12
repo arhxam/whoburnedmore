@@ -61,10 +61,11 @@ import {
   needsDeviceBind,
   recordDeviceBound,
   recordSync,
+  recordSyncFailure,
   saveAuth,
   setAutoSyncOptOut,
 } from "./config.js";
-import { agentStatusReport } from "./status.js";
+import { agentStatusReport, sourceCoverageLines } from "./status.js";
 import {
   isNewerVersion,
   readLatestVersionCache,
@@ -299,6 +300,10 @@ async function run(flags: Flags): Promise<void> {
     agent,
     attributionComplete,
   } = collected;
+  // Keep the payload on stdout unchanged, including when there is no preview.
+  if (flags.dryRun) {
+    for (const line of sourceCoverageLines(collected)) console.error(pc.dim(line));
+  }
   if (entries.length === 0) {
     console.log();
     console.log("  Nothing to burn yet — no local usage found from any coding agent.");
@@ -359,21 +364,7 @@ async function run(flags: Flags): Promise<void> {
         // Stored token, then a silent refresh, then device sign-in — the same
         // order as every other signed-in command.
         signIn: () => requireSignedIn("--local"),
-        submit: async (token, p) => {
-          // Use the same bind-before-submit path as a normal signed-in run. This
-          // also attaches the just-created device hash to first-run Codex proof
-          // metadata; binding after the write made a valid first correction fail
-          // closed and left the inflated total in place.
-          // An expired token is refreshed (or re-signed-in) once, like a normal run.
-          const result = await submitWithAuthRecovery(token, p, true);
-          if (!result) return null;
-          try {
-            recordSync();
-          } catch {
-            /* best-effort */
-          }
-          return result;
-        },
+        submit: (token, p) => submitAndRecord(token, p, true),
         openBrowser,
         log: (line) => console.log(pc.dim(line)),
       });
@@ -551,20 +542,32 @@ async function submitWithAuthRecovery(
   }
 }
 
+/** Record the final outcome after recovery, including an unsuccessful background retry. */
+async function submitAndRecord(
+  token: string, payload: SubmitPayload, interactive: boolean,
+): Promise<SubmitResponse | null> {
+  let result: SubmitResponse | null = null;
+  try {
+    result = await submitWithAuthRecovery(token, payload, interactive);
+    return result;
+  } finally {
+    try {
+      if (result) recordSync();
+      else recordSyncFailure();
+    } catch {
+      /* Status bookkeeping must never change the submit outcome. */
+    }
+  }
+}
+
 async function submitSignedIn(
   token: string,
   payload: SubmitPayload,
   flags: Flags,
   interactive: boolean,
 ): Promise<void> {
-  const result = await submitWithAuthRecovery(token, payload, interactive);
+  const result = await submitAndRecord(token, payload, interactive);
   if (!result) return;
-
-  try {
-    recordSync();
-  } catch {
-    /* best-effort — never fail a submit over a freshness stamp */
-  }
 
   // Signed-in users are already on the board, so there's no claim handoff —
   // open the org board, friends board, or their profile directly.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildStatusReport, type StatusInput } from "../src/status.js";
+import { buildStatusReport, sourceCoverageLines, type StatusInput } from "../src/status.js";
 
 const NOW = 1_700_000_000_000;
 const HOUR = 3600 * 1000;
@@ -25,7 +25,18 @@ describe("buildStatusReport (status command)", () => {
     expect(out).toContain("installed and loaded");
     expect(out).toContain("every 15m");
     expect(out).toMatch(/Fresh/);
+    expect(out).not.toContain("dashboard is up to date");
+    expect(out).toContain("--dry-run");
     expect(out).not.toMatch(/STALE/);
+  });
+
+  it("shows a failed upload even when the previous success is recent", () => {
+    for (const lastSyncAt of [null, NOW - 300_000]) {
+      const out = buildStatusReport(base({ lastSyncAt, lastSyncFailedAt: NOW - 60_000 })).join("\n");
+      expect(out).toContain("upload failed 1m ago");
+      expect(out).not.toContain("Fresh");
+    }
+    expect(buildStatusReport(base({ lastSyncFailedAt: NOW - HOUR })).join("\n")).toContain("Fresh");
   });
 
   it("warns STALE when the last sync is older than ~2x the interval", () => {
@@ -68,6 +79,33 @@ describe("buildStatusReport (status command)", () => {
       }),
     ).join("\n");
     expect(out).toMatch(/version-pinned/);
+  });
+});
+
+describe("dry-run source coverage", () => {
+  it("distinguishes an unsupported cloud source, an empty scan and a failed reader", () => {
+    const empty = { entries: [], toolsFound: [], codexReadFailed: false, cursorDashboardRead: false };
+    const out = sourceCoverageLines(empty).join("\n");
+    expect(out).toContain("ChatGPT");
+    expect(out).toContain("CODEX_HOME");
+    expect(out).toContain("Cursor report unavailable");
+    expect(out).not.toContain("0 tokens");
+    expect(sourceCoverageLines({ ...empty, codexReadFailed: true }).join("\n")).toContain("Codex CLI reader failed");
+    expect(sourceCoverageLines({ ...empty, toolsFound: ["codex"] }).join("\n")).toContain("omitted");
+  });
+
+  it("reports only token counts present in the preview and keeps Grok Build separate", () => {
+    const row = { date: "2026-06-01", model: "private-model", costUSD: 1, inputTokens: 0,
+      outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, origin: "cli" as const, verified: false };
+    const entries = [{ ...row, tool: "codex" }, { ...row, tool: "grok", inputTokens: 99 }];
+    const coverage = () => sourceCoverageLines({
+      entries, toolsFound: [], codexReadFailed: false, cursorDashboardRead: true,
+    }).join("\n");
+    expect(coverage()).toContain("Codex CLI reports 0 tokens");
+    expect(coverage()).toContain("No Grok Bot rows");
+    entries.push({ ...row, tool: "grokbot", cacheReadTokens: 12 });
+    expect(coverage()).toContain("Grok Bot usage included");
+    expect(coverage()).not.toContain("private-model");
   });
 });
 

@@ -453,6 +453,9 @@ export interface CollectResult {
   sessions: SessionEntry[];
   blocks: BlockEntry[];
   toolsFound: string[];
+  /** Local diagnostic only. An unavailable report is different from an empty one. */
+  codexReadFailed: boolean;
+  cursorDashboardRead: boolean;
   /** Tool-call frequencies parsed from local transcripts (names + counts + errors). */
   tools: ToolStat[];
   /** Skill-usage frequencies parsed from local transcripts. */
@@ -1379,6 +1382,8 @@ export async function collectAll(
       (b) => b.totalTokens,
     ),
     toolsFound,
+    codexReadFailed: !codexReplayReadSucceeded,
+    cursorDashboardRead: cursor.dashboardRead,
     tools: sanitizeToolStats(tools),
     skills: sanitizeSkillStats(skills),
     agent: sanitizeAgentStat(reconciled.agent),

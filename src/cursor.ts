@@ -260,7 +260,9 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
   entries: DailyUsageEntry[];
   blocks: BlockEntry[];
   found: boolean;
+  dashboardRead: boolean;
 }> {
+  let dashboardRead = false;
   try {
     const db = cursorDbPath();
     const token = db ? readCursorToken(db) : null;
@@ -271,7 +273,8 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
     if (cookie && !opts?.offline) {
       const events = await fetchCursorEvents(cookie);
       const { entries, blocks } = mapCursorEvents(events);
-      if (entries.length > 0) return { entries, blocks, found: true };
+      dashboardRead = true;
+      if (entries.length > 0) return { entries, blocks, found: true, dashboardRead };
     }
   } catch {
     // Primary path failed (Cursor not installed/signed in, or the dashboard
@@ -284,10 +287,10 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
   // always runs `--offline`, so it never contacts Cursor or anyone else.
   try {
     const entries = await collectCursorViaTokscale();
-    if (entries.length > 0) return { entries, blocks: [], found: true };
+    if (entries.length > 0) return { entries, blocks: [], found: true, dashboardRead };
   } catch {
     /* tokscale missing or no data — give up quietly */
   }
 
-  return { entries: [], blocks: [], found: false };
+  return { entries: [], blocks: [], found: false, dashboardRead };
 }
