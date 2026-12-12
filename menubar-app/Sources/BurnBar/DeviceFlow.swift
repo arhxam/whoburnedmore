@@ -103,7 +103,22 @@ final class DeviceFlow: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["anonKey": anonKey])
-        _ = try? await BoundedHTTP.data(for: req, maxBytes: 512 * 1024) // best-effort; refresh still works via CLI
+        // 200 bound or already linked; 409 is a definitive identity conflict.
+        // Match the CLI: only that answer stamps deviceBoundAt. Best-effort.
+        guard let (data, http) = try? await BoundedHTTP.data(for: req, maxBytes: 512 * 1024),
+              http.statusCode == 200 || http.statusCode == 409 else { return }
+        // A 200 can carry a device refresh token; keep it, like the CLI does.
+        let refreshToken = http.statusCode == 200
+            ? (try? JSONDecoder().decode(BindResp.self, from: data))?.refreshToken
+            : nil
+        try? AuthConfigStore.recordDeviceBound(
+            url: Self.configFileURL(),
+            refreshToken: refreshToken
+        )
+    }
+
+    private struct BindResp: Decodable {
+        let refreshToken: String?
     }
 
     private struct StartResp: Decodable {
