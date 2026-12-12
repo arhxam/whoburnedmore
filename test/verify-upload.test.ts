@@ -73,8 +73,11 @@ describe("verification sample", () => {
     }
   });
 
-  it("normalizes an external model id to the shared schema limit", () => {
-    const record = verifyRecord(request("id", 100, `  ${"m".repeat(200)}  `));
-    expect(record.model).toHaveLength(128);
+  it("preserves the UTF-16 cutoff and trimming when copying oversized model names", () => {
+    const long = "m".repeat(127) + "🔥" + "x".repeat(1024 * 1024);
+    expect(verifyRecord(request("id", 100, "  " + long)).model).toBe(long.slice(0, 128));
+    const padding = " ".repeat(1024 * 1024);
+    expect(verifyRecord(request("id", 100, padding + "claude-sonnet-4-6")).model).toBe("claude-sonnet-4-6");
+    expect(verifyRecord(request("id", 100, padding)).model).toBe("unknown");
   });
 });

@@ -13,11 +13,14 @@ const size = ({ record }: Candidate) => 256 + 2 * (record.reqHash.length + recor
 
 /** Project to the existing wire fields before retaining or spilling anything. */
 export function verifyRecord(r: ParsedRequest): VerifyRequestRecord {
+  const model = r.model.trim().slice(0, 128) || "unknown";
   return {
     date: r.date,
     ts: r.ts,
     tool: "claude",
-    model: r.model.trim().slice(0, 128) || "unknown",
+    // V8 can keep the entire source alive behind a slice. Copy just the
+    // bounded UTF-16 code units, including when only whitespace was removed.
+    model: Buffer.from(model, "utf16le").toString("utf16le"),
     inputTokens: r.inputTokens,
     outputTokens: r.outputTokens,
     cacheCreationTokens: r.cacheCreationTokens,
