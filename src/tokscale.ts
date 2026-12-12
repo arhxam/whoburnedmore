@@ -97,9 +97,8 @@ export const TOKSCALE_EXCLUDED_CLIENTS: Readonly<Record<string, string>> = {
   // metered on the Cursor account and split from Cursor's events by model id.
   grok: "ccusage",
   zcode: "ccusage",
-  // DeepSeek Harness: ccusage reads it from 20.1 (not yet past our 7-day
-  // release-age rule). Left out so that bump can't double-count it.
-  dsh: "ccusage from 20.1",
+  // DeepSeek Harness: read by ccusage (>= 20.1) as the `dsh` source.
+  dsh: "ccusage",
   // Read by our own native readers.
   cline: "native vscode-agents",
   roocode: "native vscode-agents",
