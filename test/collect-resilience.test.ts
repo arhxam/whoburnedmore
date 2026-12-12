@@ -57,13 +57,14 @@ describe("collectAll resilience", () => {
   it("does not persist a provenance snapshot while another transaction owns the store", async () => {
     const config = join(root, "cfg");
     const path = join(config, "native-cache-provenance.json");
-    await mkdir(`${path}.lock`, { recursive: true });
-    await writeFile(join(`${path}.lock`, `${process.pid}.${"a".repeat(32)}`), "");
+    await mkdir(config, { recursive: true });
+    await writeFile(`${path}.lock`, "busy");
     const original = JSON.stringify({ v: 1, req: {} });
     await writeFile(path, original);
     const result = await collectAll(undefined, { offline: true });
     expect(result.entries.some((e) => e.tool === "claude" && e.requestCount === 1)).toBe(true);
     expect(await readFile(path, "utf8")).toBe(original);
+    expect(await readFile(`${path}.lock`, "utf8")).toBe("busy");
   }, 60_000);
 
   it("still returns other tools' usage when an optional reader throws", async () => {
