@@ -79,9 +79,9 @@ use that agent. If the numbers are right locally but your page is stale, run
 `npx whoburnedmore status` to check background sync.
 
 For missing Codex or Grok Bot usage, `--dry-run` prints coverage on stderr alongside
-the payload preview on stdout. A missing row means the amount is unknown. Only
-rows present in the preview can report zero tokens. Codex reads local sessions
-under `CODEX_HOME`. ChatGPT and OpenAI dot activity that exists only in the cloud
+the payload preview on stdout. A missing row alone leaves the amount unknown. The
+CLI reports zero tokens only when the source explicitly supplies zero counts.
+Codex reads local sessions under `CODEX_HOME`. ChatGPT and OpenAI dot activity that exists only in the cloud
 has no import path. Grok Bot uses the Cursor account that meters it, separately
 from Grok Build. A dry run can contact Cursor and fetch pricing, but never submits
 usage to WhoBurnedMore.

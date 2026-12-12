@@ -84,22 +84,22 @@ describe("buildStatusReport (status command)", () => {
 
 describe("dry-run source coverage", () => {
   it("distinguishes an unsupported cloud source, an empty scan and a failed reader", () => {
-    const empty = { entries: [], toolsFound: [], codexReadFailed: false, cursorDashboardRead: false };
+    const empty = { entries: [], toolsFound: [], codexReport: "read" as const, grokBotReport: "unavailable" as const };
     const out = sourceCoverageLines(empty).join("\n");
     expect(out).toContain("ChatGPT");
     expect(out).toContain("CODEX_HOME");
     expect(out).toContain("Cursor report unavailable");
     expect(out).not.toContain("0 tokens");
-    expect(sourceCoverageLines({ ...empty, codexReadFailed: true }).join("\n")).toContain("Codex CLI reader failed");
+    expect(sourceCoverageLines({ ...empty, codexReport: "unavailable" }).join("\n")).toContain("Codex CLI reader failed");
     expect(sourceCoverageLines({ ...empty, toolsFound: ["codex"] }).join("\n")).toContain("omitted");
   });
 
-  it("reports only token counts present in the preview and keeps Grok Build separate", () => {
+  it("reports explicit zeros even when filtered out and keeps Grok Build separate", () => {
     const row = { date: "2026-06-01", model: "private-model", costUSD: 1, inputTokens: 0,
       outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, origin: "cli" as const, verified: false };
-    const entries = [{ ...row, tool: "codex" }, { ...row, tool: "grok", inputTokens: 99 }];
+    const entries = [{ ...row, tool: "grok", inputTokens: 99 }];
     const coverage = () => sourceCoverageLines({
-      entries, toolsFound: [], codexReadFailed: false, cursorDashboardRead: true,
+      entries, toolsFound: [], codexReport: "zero", grokBotReport: "read",
     }).join("\n");
     expect(coverage()).toContain("Codex CLI reports 0 tokens");
     expect(coverage()).toContain("No Grok Bot rows");

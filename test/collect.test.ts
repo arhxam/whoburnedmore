@@ -8,6 +8,7 @@ import {
   CCUSAGE_TIMEOUT_MS,
   codexReplayCorrectionMetadata,
   codexReplayTombstoneDates,
+  codexReportStatus,
   dedupeBlocks,
   dedupeDaily,
   dedupeSessions,
@@ -57,6 +58,19 @@ const found = (entries: DailyUsageEntry[]): NativeCollectResult => ({
   filesScanned: entries.length,
 });
 const notFound: NativeCollectResult = { entries: [], found: false, filesScanned: 0 };
+
+describe("Codex report coverage", () => {
+  it("requires explicit zero counts on dated rows, even if the summary says zero", () => {
+    const day = { date: "2026-06-10", inputTokens: 0, outputTokens: 0,
+      cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0 };
+    expect(codexReportStatus(null)).toBe("unavailable");
+    expect(codexReportStatus({ daily: [], totals: { totalTokens: 0 } })).toBe("read");
+    expect(codexReportStatus({ daily: [day] })).toBe("zero");
+    expect(mapCcusageDaily("codex", { daily: [day] })).toEqual([]);
+    expect(codexReportStatus({ daily: [day, { ...day, outputTokens: 2 }] })).toBe("read");
+    expect(codexReportStatus({ daily: [{ ...day, inputTokens: undefined }] })).toBe("read");
+  });
+});
 
 describe("mapConcurrent", () => {
   it("preserves input order while bounding active workers", async () => {

@@ -454,8 +454,8 @@ export interface CollectResult {
   blocks: BlockEntry[];
   toolsFound: string[];
   /** Local diagnostic only. An unavailable report is different from an empty one. */
-  codexReadFailed: boolean;
-  cursorDashboardRead: boolean;
+  codexReport: "unavailable" | "read" | "zero";
+  grokBotReport: "unavailable" | "read" | "zero";
   /** Tool-call frequencies parsed from local transcripts (names + counts + errors). */
   tools: ToolStat[];
   /** Skill-usage frequencies parsed from local transcripts. */
@@ -467,6 +467,17 @@ export interface CollectResult {
   /** Claude Code transcripts skipped because read access was denied (local paths;
    *  shown in the terminal only, never submitted). */
   unreadableClaudeFiles?: string[];
+}
+
+/** Empty daily arrays can also have zero totals. Require actual dated rows. */
+export function codexReportStatus(json: unknown): CollectResult["codexReport"] {
+  const daily = (json as { daily?: unknown } | null)?.daily;
+  if (!Array.isArray(daily)) return "unavailable";
+  const zero = daily.length > 0 && daily.every(day =>
+    typeof day?.date === "string" && plausibleUsageDate(day.date) && day.totalTokens === 0 &&
+    day.inputTokens === 0 && day.outputTokens === 0 && day.cacheCreationTokens === 0 && day.cacheReadTokens === 0
+  );
+  return zero ? "zero" : "read";
 }
 
 export function codexReplayTombstoneDates(
@@ -1244,6 +1255,7 @@ export async function collectAll(
   // budget keeps a heavy corpus from silently disappearing from the payload.
   const fallbacks = new Map<string, DailyUsageEntry[]>();
   let codexReplayReadSucceeded = false;
+  let codexReport: CollectResult["codexReport"] = "unavailable";
   for (const source of ccusageFallbackSources(native)) {
     const json = await runCcusage(
       cmd,
@@ -1252,7 +1264,10 @@ export async function collectAll(
       source === "claude" ? ccusageClaudeEnv() : undefined,
       CCUSAGE_FALLBACK_TIMEOUT_MS,
     );
-    if (source === "codex") codexReplayReadSucceeded = json !== null;
+    if (source === "codex") {
+      codexReplayReadSucceeded = json !== null;
+      codexReport = codexReportStatus(json);
+    }
     fallbacks.set(source, json ? mapCcusageDaily(source, json) : []);
   }
   const codexReplayEntries = fallbacks.get("codex") ?? [];
@@ -1382,8 +1397,8 @@ export async function collectAll(
       (b) => b.totalTokens,
     ),
     toolsFound,
-    codexReadFailed: !codexReplayReadSucceeded,
-    cursorDashboardRead: cursor.dashboardRead,
+    codexReport,
+    grokBotReport: cursor.grokBotReport,
     tools: sanitizeToolStats(tools),
     skills: sanitizeSkillStats(skills),
     agent: sanitizeAgentStat(reconciled.agent),

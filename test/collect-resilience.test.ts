@@ -56,7 +56,7 @@ afterEach(async () => {
 describe("collectAll resilience", () => {
   it("still returns other tools' usage when an optional reader throws", async () => {
     const result = await collectAll(undefined, { offline: true });
-    expect(result.cursorDashboardRead).toBe(false);
+    expect(result.grokBotReport).toBe("unavailable");
     expect(result.toolsFound).toContain("claude");
     expect(result.toolsFound).not.toContain("cline");
     expect(result.toolsFound).not.toContain("continue");

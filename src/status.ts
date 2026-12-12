@@ -112,27 +112,23 @@ export function buildStatusReport(s: StatusInput): string[] {
   return lines;
 }
 
-/** Describe only the final preview. Empty or unavailable sources have unknown usage. */
+/** Use the final preview for inclusion and the original reports for explicit zeros. */
 export function sourceCoverageLines(
-  { entries, toolsFound, codexReadFailed, cursorDashboardRead }: Pick<
-    CollectResult, "entries" | "toolsFound" | "codexReadFailed" | "cursorDashboardRead"
-  >,
+  result: Pick<CollectResult, "entries" | "toolsFound" | "codexReport" | "grokBotReport">,
 ): string[] {
   function describe(tool: string, name: string, missing: string): string {
-    const rows = entries.filter(e => e.tool === tool);
-    if (rows.length === 0) {
-      return toolsFound.includes(tool) ? `${name} rows were omitted from the preview.` : missing;
-    }
-    const hasTokens = rows.some(e => e.inputTokens || e.outputTokens || e.cacheCreationTokens || e.cacheReadTokens);
-    return hasTokens ? `${name} usage included.` : `${name} reports 0 tokens in the preview rows.`;
+    if (result.entries.some(e => e.tool === tool)) return `${name} usage included.`;
+    const report = tool === "codex" ? result.codexReport : result.grokBotReport;
+    if (report === "zero") return `${name} reports 0 tokens. No rows to upload.`;
+    return result.toolsFound.includes(tool) ? `${name} rows were omitted from the preview.` : missing;
   }
   return [
     "  Source coverage for this preview",
     "  • ChatGPT and OpenAI dot activity that exists only in the cloud is unsupported.",
-    "  • " + describe("codex", "Codex CLI", codexReadFailed
+    "  • " + describe("codex", "Codex CLI", result.codexReport === "unavailable"
       ? "Codex CLI reader failed. Local usage is unknown."
       : "No Codex CLI rows found. Check sessions and archived_sessions under CODEX_HOME (default ~/.codex)."),
-    "  • " + describe("grokbot", "Grok Bot", cursorDashboardRead
+    "  • " + describe("grokbot", "Grok Bot", result.grokBotReport !== "unavailable"
       ? "No Grok Bot rows found in the Cursor report. Grok Build is separate."
       : "Grok Bot usage unknown. Cursor report unavailable. Check your Cursor sign-in."),
   ];
