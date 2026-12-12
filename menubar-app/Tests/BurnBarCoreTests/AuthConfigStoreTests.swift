@@ -53,6 +53,29 @@ final class AuthConfigStoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "unchanged")
     }
 
+    func testRecordDeviceBoundSavesARefreshTokenFromTheBind() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("burnbar-bound-refresh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("config.json")
+        _ = try AuthConfigStore.persist(url: url, token: "access", refreshToken: "", handle: "alice")
+
+        try AuthConfigStore.recordDeviceBound(url: url, refreshToken: "device-refresh", when: 1)
+        var stamped = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        )
+        XCTAssertEqual(stamped["refreshToken"] as? String, "device-refresh")
+
+        // No token in the answer (e.g. 409): an existing one is kept.
+        try AuthConfigStore.recordDeviceBound(url: url, refreshToken: nil, when: 2)
+        stamped = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+        )
+        XCTAssertEqual(stamped["refreshToken"] as? String, "device-refresh")
+        XCTAssertEqual((stamped["deviceBoundAt"] as? NSNumber)?.int64Value, 2)
+    }
+
     func testRecordDeviceBoundKeepsTheSignInAndOwnerOnlyMode() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("burnbar-bound-\(UUID().uuidString)")

@@ -32,11 +32,17 @@ public enum AuthConfigStore {
 
     /// Stamp `deviceBoundAt` after `/v1/me/devices/bind` returns a definitive
     /// answer. The value is epoch milliseconds, matching the CLI's `recordDeviceBound`.
+    /// A refresh token returned by the bind is saved too, as the CLI does: once
+    /// `deviceBoundAt` is set the CLI never re-binds, so it would never get it.
     public static func recordDeviceBound(
         url: URL,
+        refreshToken: String? = nil,
         when: Int = Int(Date().timeIntervalSince1970 * 1000)
     ) throws {
         var object = try readMergingObject(at: url)
+        if let refreshToken, !refreshToken.isEmpty {
+            object["refreshToken"] = refreshToken
+        }
         object["deviceBoundAt"] = NSNumber(value: when)
         try writePrivateObject(object, at: url)
     }
