@@ -574,6 +574,9 @@ export interface UserProfileResponse {
     outputTokens: number;
     cacheCreationTokens: number;
     cacheReadTokens: number;
+    /** Complete day-level rollups for range breakdowns; independent of the entries cap. */
+    byTool?: Array<{ tool: string; tokens: number; costUSD: number }>;
+    byModel?: Array<{ model: string; tokens: number; costUSD: number }>;
   }>;
   byTool: Array<{ tool: string; tokens: number; costUSD: number }>;
   byModel: Array<{ model: string; tokens: number; costUSD: number }>;
