@@ -2,6 +2,13 @@ import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { MAX_NATIVE_FILE_BYTES } from "./file-cache.js";
 
+export type JsonlReadFailure = "unreadable" | "permission-denied" | "too-large" | "timed-out" | "request-budget" | "scratch";
+
+/** Preserve failures from the line consumer separately from transcript I/O. */
+export class JsonlConsumerError extends Error {
+  constructor(readonly reason: "request-budget" | "scratch") { super(reason); }
+}
+
 /** Stream transcripts without a total-file ceiling. Bound individual records so
  * malformed input cannot grow a pending line without limit. Decode only after
  * joining bytes, preserving UTF-8 characters split across read boundaries. */
@@ -9,7 +16,7 @@ export async function readJsonlStream(
   path: string,
   onLine: (line: string) => void,
   opts: { deadline: number; now?: () => number; maxLineBytes?: number },
-): Promise<{ ok: true } | { ok: false; reason: "unreadable" | "permission-denied" | "too-large" | "timed-out" }> {
+): Promise<{ ok: true } | { ok: false; reason: JsonlReadFailure }> {
   const now = opts.now ?? Date.now;
   const maxLineBytes = Math.max(1, opts.maxLineBytes ?? MAX_NATIVE_FILE_BYTES);
   let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -54,6 +61,7 @@ export async function readJsonlStream(
     if (now() > opts.deadline) return { ok: false, reason: "timed-out" };
     return { ok: true };
   } catch (err) {
+    if (err instanceof JsonlConsumerError) return { ok: false, reason: err.reason };
     // A permission error is permanent for this file (e.g. a root-owned
     // transcript left by `sudo claude`); callers may skip it and keep going.
     const code = (err as NodeJS.ErrnoException | undefined)?.code;

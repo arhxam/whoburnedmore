@@ -26,13 +26,14 @@
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { DailyUsageEntry } from "../shared.js";
+import { VerifyRequests } from "./verify-requests.js";
+import type { DailyUsageEntry, VerifyRequestRecord } from "../shared.js";
 import { estimateCostUSD } from "../pricing.js";
 import {
   nativeCachePath,
   readFilesWithCache,
 } from "./file-cache.js";
-import { readJsonlStream } from "./jsonl-stream.js";
+import { readJsonlStream, JsonlConsumerError, type JsonlReadFailure } from "./jsonl-stream.js";
 import { localUsageDate } from "./usage-date.js";
 
 /** One deduped provider request extracted from a transcript line. */
@@ -171,7 +172,7 @@ export function accumulateClaudeLines(
 
 /** Bound retained request data as well as the pending JSONL record. Long tool
  * output does not consume this budget; only distinct usage records do. */
-const MAX_CLAUDE_REQUEST_BYTES = 64 * 1024 * 1024;
+export const MAX_CLAUDE_REQUEST_BYTES = 64 * 1024 * 1024;
 function boundedLineAccumulator(acc: ClaudeAccumulator, maxBytes = MAX_CLAUDE_REQUEST_BYTES): (line: string) => void {
   const size = (r: ParsedRequest) => 256 + 2 * (r.key.length + r.model.length + r.date.length);
   let retainedBytes = [...acc.values()].reduce((total, r) => total + size(r), 0);
@@ -181,7 +182,7 @@ function boundedLineAccumulator(acc: ClaudeAccumulator, maxBytes = MAX_CLAUDE_RE
     const previous = acc.get(r.key);
     if (previous && reqTokens(r) <= reqTokens(previous)) return;
     const nextBytes = retainedBytes + size(r) - (previous ? size(previous) : 0);
-    if (nextBytes > maxBytes) throw new Error("Claude request memory budget exceeded");
+    if (nextBytes > maxBytes) throw new JsonlConsumerError("request-budget");
     acc.set(r.key, r);
     retainedBytes = nextBytes;
   };
@@ -478,19 +479,18 @@ export async function collectClaudeNative(
   };
 }
 
-/**
- * Per-request skeleton for `whoburnedmore verify`: the DEDUPED provider requests
- * (each carrying its timestamp), NOT aggregated to daily. Reuses the exact same
- * read + dedup as `collectClaudeNative` — so the totals line up with what was
- * submitted — but returns one record per distinct request so the server can run
- * its forensic checks (internal consistency, physical throughput, request
- * density). Still content-free: only token counts, model, timestamp, and the
- * (message-id, request-id) key. Best-effort, time-bounded like the aggregate read.
- */
+interface VerifyScan {
+  requests: VerifyRequestRecord[];
+  found: boolean;
+  reason?: JsonlReadFailure;
+  truncated?: boolean;
+}
+
+/** Resolve max-token duplicates across all files before sampling for verify. */
 export async function collectClaudeRequests(
   env = process.env,
-  opts: { budgetMs?: number; now?: () => number; maxFileBytes?: number; maxRequestBytes?: number } = {},
-): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean }> {
+  opts: { budgetMs?: number; now?: () => number; maxFileBytes?: number; maxRequestBytes?: number; maxRequests?: number } = {},
+): Promise<VerifyScan> {
   const dirs = resolveClaudeProjectDirs(env);
   const files: string[] = [];
   for (const dir of dirs) files.push(...(await listJsonl(dir)));
@@ -498,28 +498,35 @@ export async function collectClaudeRequests(
 
   const now = opts.now ?? Date.now;
   const deadline = now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS);
-  const acc: ClaudeAccumulator = new Map();
-  const onLine = boundedLineAccumulator(acc, opts.maxRequestBytes);
-  let skipped = false;
-  for (const f of files) {
-    if (now() > deadline) {
-      return { requests: [], found: false, timedOut: true };
+  const sample = new VerifyRequests(opts.maxRequestBytes ?? MAX_CLAUDE_REQUEST_BYTES, opts.maxRequests);
+  const onLine = (line: string) => {
+    const request = parseClaudeLine(line);
+    if (request) sample.add(request, reqTokens(request));
+  };
+  const scan = async (): Promise<VerifyScan> => {
+    let skipped = false;
+    for (const file of files) {
+      if (now() > deadline) return { requests: [], found: false, reason: "timed-out" };
+      const read = await readJsonlStream(file, onLine, { maxLineBytes: opts.maxFileBytes, deadline, now });
+      if (!read.ok && read.reason === "permission-denied") {
+        skipped = true;
+        continue;
+      }
+      if (!read.ok) return { requests: [], found: false, reason: read.reason };
     }
-    const read = await readJsonlStream(f, onLine, {
-      maxLineBytes: opts.maxFileBytes,
-      deadline,
-      now,
-    });
-    if (!read.ok && read.reason === "permission-denied") {
-      // Denied at open, so no partial lines were consumed. Keep verifying the
-      // rest (as the usage read does) but flag the upload as incomplete.
-      skipped = true;
-      continue;
-    }
-    if (!read.ok) {
-      // Never expose a partial verification skeleton as complete.
-      return { requests: [], found: false, timedOut: true };
-    }
+    const result = await sample.finish(deadline, now);
+    if ("reason" in result) return { requests: [], found: false, reason: result.reason };
+    return {
+      found: true,
+      requests: result.requests,
+      truncated: skipped || result.truncated,
+      ...(skipped ? { reason: "permission-denied" } : {}),
+    };
+  };
+  try {
+    return await scan().finally(() => sample.close());
+  } catch {
+    // Scratch flush or cleanup failed. Do not send an incomplete sample.
+    return { requests: [], found: false, reason: "scratch" };
   }
-  return { requests: [...acc.values()], found: true, ...(skipped ? { timedOut: true } : {}) };
 }
