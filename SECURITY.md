@@ -36,6 +36,12 @@ truncated SHA-256 hash of the provider message/request identifiers. Raw identifi
 not sent. The payload includes the CLI version, keeps at most the 50,000 most recent
 requests, and marks a capped or incomplete scan as truncated.
 
+Above 50,000 distinct requests, verification groups records in a private
+`wbm-verify-*` directory under the system temporary directory. It writes only
+the verification fields above, a token sum and the original scan order. Disk
+usage grows with the number of records. The CLI removes the directory on
+completion or a handled failure. A forced shutdown can leave temporary files.
+
 The `verify` command starts this separate flow; a normal interactive sync can also offer
 “Verify now?” for a suppressed account. In an interactive terminal verification asks
 before sending. Background sync does not send this breakdown. See `runVerify` and

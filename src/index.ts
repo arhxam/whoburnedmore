@@ -50,7 +50,7 @@ import { daemonLoop } from "./daemon.js";
 import { collectAll, type ProgressFn } from "./collect.js";
 import { antigravityNoticeLines, detectAntigravity } from "./antigravity.js";
 import { collectClaudeRequests } from "./native/claude.js";
-import { prepareVerifyUpload, verifyReadFailureLines } from "./verify-upload.js";
+import { verifyReadFailureLines } from "./verify-upload.js";
 import {
   autoSyncOptedOut,
   clearAuth,
@@ -898,16 +898,16 @@ async function runVerify(): Promise<void> {
   // `verify` is an interactive, user-initiated command, so it gets a longer read
   // budget than background collection: heavy users are exactly the ones most
   // likely to need verification.
-  const { requests, found, reason } = await collectClaudeRequests(process.env, {
+  const { requests: records, found, reason, truncated } = await collectClaudeRequests(process.env, {
     budgetMs: VERIFY_READ_BUDGET_MS,
   });
-  if (reason && requests.length === 0) {
+  if (reason && records.length === 0) {
     const [message, hint] = verifyReadFailureLines(reason);
     console.log(pc.yellow(`  ${message}`));
     console.log(pc.dim(`  ${hint}`));
     return;
   }
-  if (!found || requests.length === 0) {
+  if (!found || records.length === 0) {
     console.log(
       pc.yellow("  No local Claude Code logs found on this machine to verify."),
     );
@@ -918,9 +918,6 @@ async function runVerify(): Promise<void> {
     );
     return;
   }
-
-  // Skipped permission-denied files make the scan partial even below the cap.
-  const { records, truncated } = prepareVerifyUpload(requests, reason !== undefined);
 
   console.log(
     pc.dim(

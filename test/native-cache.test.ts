@@ -447,6 +447,7 @@ describe("claude native reader resilience", () => {
         expect(verify.found).toBe(true);
         expect(verify.requests).toHaveLength(1);
         expect(verify.reason).toBe("permission-denied");
+        expect(verify.truncated).toBe(true);
 
         // chmod changes neither size nor mtime, so a cached "skip" would stick.
         await chmod(locked, 0o644);

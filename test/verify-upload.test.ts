@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ParsedRequest } from "../src/native/claude.js";
-import { prepareVerifyUpload, verifyReadFailureLines } from "../src/verify-upload.js";
+import { VerifyRequests, verifyRecord } from "../src/native/verify-requests.js";
+import { verifyReadFailureLines } from "../src/verify-upload.js";
 
 const request = (key: string, ts: number, model = "claude-sonnet-4-6"): ParsedRequest => ({
   key,
@@ -17,6 +21,7 @@ const request = (key: string, ts: number, model = "claude-sonnet-4-6"): ParsedRe
 describe("verify read failures", () => {
   it.each([
     ["request-budget", /64 MiB.*memory/i],
+    ["scratch", /temporary storage/],
     ["too-large", /single.*line/i],
     ["unreadable", /could not read/i],
     ["permission-denied", /permission/i],
@@ -29,29 +34,47 @@ describe("verify read failures", () => {
   });
 });
 
-describe("prepareVerifyUpload", () => {
-  it("marks a scan with skipped files as truncated even below the row cap", () => {
-    const prepared = prepareVerifyUpload([request("provider-id", 100)], true);
-    expect(prepared.truncated).toBe(true);
-    expect(prepared.records).toHaveLength(1);
-  });
-
-  it("caps to the most recent records and never exposes raw provider ids", () => {
-    const prepared = prepareVerifyUpload(
-      [request("old-secret", 100), request("new-secret", 300), request("mid-secret", 200)],
-      false,
-      2,
-    );
-    expect(prepared.truncated).toBe(true);
-    expect(prepared.records.map((r) => r.ts)).toEqual([300, 200]);
-    expect(prepared.records.every((r) => !r.reqHash.includes("secret"))).toBe(true);
+describe("verification sample", () => {
+  it("only buffers projected fields and releases scratch files on success or timeout", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verify-test-"));
+    try {
+      for (const name of ["TMPDIR", "TEMP", "TMP"]) vi.stubEnv(name, dir);
+      for (const deadline of [Infinity, 1]) {
+        const sample = new VerifyRequests(64 * 1024, 2);
+        try {
+          sample.add(request("old-secret", 100), 37);
+          sample.add(request("new-secret", 300), 37);
+          expect(readdirSync(dir)).toEqual([]);
+          sample.add(request("mid-secret", 200), 37);
+          let clock = 0;
+          const result = await sample.finish(deadline, () => clock++);
+          const scratch = join(dir, readdirSync(dir)[0]);
+          const files = readdirSync(scratch);
+          expect(files.length).toBeGreaterThan(0);
+          for (const file of files) {
+            const path = join(scratch, file);
+            expect(readFileSync(path, "utf8")).not.toContain("secret");
+            if (process.platform !== "win32") expect(statSync(path).mode & 0o077).toBe(0);
+          }
+          if (deadline === 1) {
+            expect(result).toEqual({ reason: "timed-out" });
+          } else {
+            if ("reason" in result) throw new Error(result.reason);
+            expect(result.truncated).toBe(true);
+            expect(result.requests.map(r => r.ts)).toEqual([300, 200]);
+            expect(JSON.stringify(result.requests)).not.toMatch(/secret|order|tokens"/);
+          }
+        } finally { sample.close(); }
+        expect(readdirSync(dir)).toEqual([]);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("normalizes an external model id to the shared schema limit", () => {
-    const [record] = prepareVerifyUpload(
-      [request("id", 100, `  ${"m".repeat(200)}  `)],
-      false,
-    ).records;
+    const record = verifyRecord(request("id", 100, `  ${"m".repeat(200)}  `));
     expect(record.model).toHaveLength(128);
   });
 });
