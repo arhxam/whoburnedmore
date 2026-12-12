@@ -31,6 +31,9 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Hard cap on the fetch — the check is raced against collection, but a stuck
  *  registry must never hold a run (or a background tick) hostage. */
 const FETCH_TIMEOUT_MS = 5_000;
+/** After a failed fetch (offline, firewalled, registry down), wait this long
+ *  before trying again, so a 15-minute background tick doesn't retry every time. */
+const FAILURE_BACKOFF_MS = 6 * 60 * 60 * 1000;
 /** The document is tiny; anything larger is not what we asked for. */
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
@@ -39,15 +42,34 @@ export interface LatestVersionCache {
   version: string;
 }
 
+/** On-disk shape. `version` is null and `failed` set when the last fetch failed
+ *  and no earlier answer was known. */
+interface StoredLatestVersion {
+  fetchedAt: number;
+  version: string | null;
+  failed?: boolean;
+}
+
+function parseStored(content: string): StoredLatestVersion | null {
+  const parsed = JSON.parse(content) as StoredLatestVersion;
+  if (typeof parsed?.fetchedAt !== "number" || !Number.isFinite(parsed.fetchedAt)) return null;
+  if (parsed.version !== null && !parseVersion(parsed.version)) return null;
+  return { fetchedAt: parsed.fetchedAt, version: parsed.version, failed: parsed.failed === true };
+}
+
+function asCache(stored: StoredLatestVersion | null): LatestVersionCache | null {
+  return stored && stored.version ? { fetchedAt: stored.fetchedAt, version: stored.version } : null;
+}
+
 export function latestVersionCachePath(dir = defaultConfigDir()): string {
   return join(dir, "latest-version-cache.json");
 }
 
 /** Parse a strict `x.y.z` version into numeric triplets, or null when the shape
- *  is anything else (prereleases, tags, garbage). Build metadata is ignored. */
+ *  is anything else (prereleases, build metadata, tags, garbage). */
 export function parseVersion(version: unknown): [number, number, number] | null {
   if (typeof version !== "string") return null;
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/.exec(version.trim());
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
@@ -70,16 +92,7 @@ export async function readLatestVersionCache(
   path: string = latestVersionCachePath(),
 ): Promise<LatestVersionCache | null> {
   try {
-    const read = await readTextFileCapped(path, { maxBytes: MAX_RESPONSE_BYTES });
-    if (!read.ok) return null;
-    const parsed = JSON.parse(read.content) as LatestVersionCache;
-    if (
-      typeof parsed?.fetchedAt === "number" &&
-      Number.isFinite(parsed.fetchedAt) &&
-      parseVersion(parsed.version)
-    ) {
-      return parsed;
-    }
+    return asCache(await readStored(path));
   } catch {
     // missing or corrupt cache — treat as absent
   }
@@ -94,24 +107,50 @@ export function readLatestVersionCacheSync(
   try {
     const content = readTextFileSyncCapped(path, MAX_RESPONSE_BYTES);
     if (content === null) return null;
-    const parsed = JSON.parse(content) as LatestVersionCache;
-    if (
-      typeof parsed?.fetchedAt === "number" &&
-      Number.isFinite(parsed.fetchedAt) &&
-      parseVersion(parsed.version)
-    ) {
-      return parsed;
-    }
+    return asCache(parseStored(content));
   } catch {
     // missing or corrupt cache — treat as absent
   }
   return null;
 }
 
-async function fetchLatestVersion(url: string): Promise<string | null> {
+async function readStored(path: string): Promise<StoredLatestVersion | null> {
   try {
+    const read = await readTextFileCapped(path, { maxBytes: MAX_RESPONSE_BYTES });
+    return read.ok ? parseStored(read.content) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeStored(path: string, value: StoredLatestVersion): Promise<void> {
+  try {
+    const dir = dirname(path);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+    // Write-then-rename so a concurrent run (foreground + background sync) can
+    // never read a torn half-written cache. Same pattern as pricing-live.ts.
+    const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(value), { encoding: "utf8", flag: "wx", mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, path);
+    } finally {
+      await unlink(tmp).catch(() => undefined);
+    }
+  } catch {
+    // cache write is best-effort
+  }
+}
+
+async function fetchLatestVersion(url: string, cancel?: AbortSignal): Promise<string | null> {
+  try {
+    const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    const signal = cancel && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([timeout, cancel])
+      : timeout;
     const res = await fetch(url, {
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal,
       redirect: "error",
       // A plain GET — no cookies, no auth, nothing about this machine or its
       // usage crosses the wire beyond what npm already sees when it installs.
@@ -138,6 +177,8 @@ export async function refreshLatestVersion(
     now?: () => number;
     cachePath?: string;
     offline?: boolean;
+    /** Abort the fetch (the run is done and won't wait for a slow registry). */
+    signal?: AbortSignal;
   } = {},
 ): Promise<string | null> {
   const env = opts.env ?? process.env;
@@ -145,30 +186,24 @@ export async function refreshLatestVersion(
   if (opts.offline || env.WHOBURNEDMORE_VERSION_CHECK_OFFLINE) return null;
 
   const path = opts.cachePath ?? latestVersionCachePath();
-  const cached = await readLatestVersionCache(path);
-  if (cached && now() - cached.fetchedAt < CACHE_TTL_MS) return cached.version;
-
-  const live = await fetchLatestVersion(env.WHOBURNEDMORE_VERSION_CHECK_URL ?? DEFAULT_LATEST_URL);
-  if (!live) return cached?.version ?? null;
-
-  try {
-    const dir = dirname(path);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    await chmod(dir, 0o700);
-    // Write-then-rename so a concurrent run (foreground + background sync) can
-    // never read a torn half-written cache.
-    const serialized = JSON.stringify({ fetchedAt: now(), version: live });
-    const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-    try {
-      await writeFile(tmp, serialized, { encoding: "utf8", flag: "wx", mode: 0o600 });
-      await chmod(tmp, 0o600);
-      await rename(tmp, path);
-    } finally {
-      await unlink(tmp).catch(() => undefined);
-    }
-  } catch {
-    // cache write is best-effort; the live answer is already in hand
+  const stored = await readStored(path);
+  if (stored) {
+    const age = now() - stored.fetchedAt;
+    const ttl = stored.failed ? FAILURE_BACKOFF_MS : CACHE_TTL_MS;
+    if (age >= 0 && age < ttl) return stored.version;
   }
+
+  const live = await fetchLatestVersion(
+    env.WHOBURNEDMORE_VERSION_CHECK_URL ?? DEFAULT_LATEST_URL,
+    opts.signal,
+  );
+  if (!live) {
+    // Remember the failure (keeping any earlier answer) so an offline machine
+    // doesn't hit the registry on every background tick.
+    await writeStored(path, { fetchedAt: now(), version: stored?.version ?? null, failed: true });
+    return stored?.version ?? null;
+  }
+  await writeStored(path, { fetchedAt: now(), version: live });
   return live;
 }
 

@@ -255,18 +255,28 @@ async function run(flags: Flags): Promise<void> {
     : startProgress();
   // Race the read-only registry version check against collection — it answers
   // long before parsing finishes, so it costs the run nothing. Skipped entirely
-  // in --local mode: the "fully offline" promise must hold literally. The probe
+  // in --local and --dry-run: those runs must not add a network call. The probe
   // only refreshes the cache; the notice prints from cache at the end of the run.
-  const latestVersionProbe = flags.local
+  const versionCheckAbort = new AbortController();
+  const latestVersionProbe = flags.local || flags.dryRun
     ? null
-    : refreshLatestVersion().catch(() => null);
+    : refreshLatestVersion({ signal: versionCheckAbort.signal }).catch(() => null);
   let collected;
   try {
     collected = await collectAll(progress.onProgress, { offline: flags.local });
   } finally {
     progress.stop();
   }
-  if (latestVersionProbe) await latestVersionProbe;
+  // Give a slow registry a brief moment, never the full fetch timeout: the
+  // check must not add seconds to a run or a background tick.
+  if (latestVersionProbe) {
+    await Promise.race([
+      latestVersionProbe,
+      new Promise<void>((resolve) => setTimeout(resolve, 300).unref()),
+    ]);
+    // Still pending: cancel it so the open socket can't hold the process open.
+    versionCheckAbort.abort();
+  }
   const unreadable = collected.unreadableClaudeFiles ?? [];
   if (unreadable.length > 0 && !flags.quiet) {
     console.log(
@@ -1132,7 +1142,7 @@ async function main(): Promise<void> {
   switch (command) {
     case "run":
       await run(flags);
-      await printUpgradeNotice();
+      if (!flags.dryRun) await printUpgradeNotice();
       break;
     case "sync": {
       // Background sync only runs once this machine has an anonymous key from a

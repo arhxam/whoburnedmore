@@ -94,6 +94,16 @@ describe("buildStatusReport — version staleness", () => {
     ).join("\n");
     expect(unknown).not.toContain("is out");
 
+    // No background job (or sync turned off): nothing is pinned, so no notice.
+    const notInstalled = buildStatusReport(
+      base({ installed: false, currentVersion: "0.9.27", latestVersion: "0.9.28" }),
+    ).join("\n");
+    expect(notInstalled).not.toContain("is out");
+    const optedOut = buildStatusReport(
+      base({ optedOut: true, currentVersion: "0.9.27", latestVersion: "0.9.28" }),
+    ).join("\n");
+    expect(optedOut).not.toContain("is out");
+
     // Older inputs without version fields render exactly as before.
     const legacy = buildStatusReport(base()).join("\n");
     expect(legacy).not.toContain("• CLI:");

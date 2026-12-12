@@ -55,6 +55,12 @@ describe("parseVersion", () => {
     expect(parseVersion(42)).toBeNull();
     expect(parseVersion("0.9.28\n\u001b[31m")).toBeNull();
   });
+
+  it("never treats a prerelease or build as a release", () => {
+    expect(parseVersion("0.9.34-rc.1")).toBeNull();
+    expect(parseVersion("0.9.34+build.5")).toBeNull();
+    expect(isNewerVersion("0.9.33", "0.9.34-rc.1")).toBe(false);
+  });
 });
 
 describe("isNewerVersion", () => {
@@ -114,6 +120,43 @@ describe("refreshLatestVersion", () => {
     await expect(
       refreshLatestVersion({ env, cachePath: await tmpCachePath() }),
     ).resolves.toBeNull();
+  });
+
+  it("remembers a failed fetch so offline machines don't retry every tick", async () => {
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits++;
+      res.statusCode = 500;
+      res.end("down");
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("no server address");
+    const env = {
+      WHOBURNEDMORE_VERSION_CHECK_URL: `http://127.0.0.1:${addr.port}/latest`,
+    } as NodeJS.ProcessEnv;
+    const path = await tmpCachePath();
+    const t0 = Date.now();
+    expect(await refreshLatestVersion({ env, cachePath: path, now: () => t0 })).toBeNull();
+    expect(await refreshLatestVersion({ env, cachePath: path, now: () => t0 + 60 * 60 * 1000 })).toBeNull();
+    expect(hits).toBe(1);
+    // The failure marker is not a version: readers still see "no information".
+    expect(await readLatestVersionCache(path)).toBeNull();
+    // After the backoff it tries again.
+    await refreshLatestVersion({ env, cachePath: path, now: () => t0 + 7 * 60 * 60 * 1000 });
+    expect(hits).toBe(2);
+  });
+
+  it("keeps the last known version through a failed refresh", async () => {
+    const path = await tmpCachePath();
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    await writeFile(path, JSON.stringify({ fetchedAt: weekAgo, version: "0.9.28" }));
+    const env = {
+      WHOBURNEDMORE_VERSION_CHECK_URL: "http://127.0.0.1:1/nope",
+    } as NodeJS.ProcessEnv;
+    await refreshLatestVersion({ env, cachePath: path });
+    expect((await readLatestVersionCache(path))?.version).toBe("0.9.28");
   });
 
   it("rejects a malformed registry answer", async () => {

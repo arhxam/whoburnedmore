@@ -2,6 +2,7 @@ import {
   autoSyncDrift,
   autoSyncInstalled,
   autoSyncLoaded,
+  CLI_VERSION,
   resolveNodePath,
   SYNC_INTERVAL_MINUTES,
   syncIntervalLabel,
@@ -10,10 +11,6 @@ import {
 } from "./autosync.js";
 import { loadConfig } from "./config.js";
 import { isNewerVersion, readLatestVersionCacheSync, updateNoticeLines } from "./version-check.js";
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-const CLI_VERSION = (require("../package.json") as { version: string }).version;
 
 export interface StatusInput {
   installed: boolean;
@@ -69,7 +66,14 @@ export function buildStatusReport(s: StatusInput): string[] {
 
   if (s.currentVersion) {
     lines.push(`  • CLI: v${s.currentVersion}`);
-    if (s.latestVersion && isNewerVersion(s.currentVersion, s.latestVersion)) {
+    // The notice is about the pinned background job, so only show it when one
+    // is installed and switched on.
+    if (
+      s.installed &&
+      !s.optedOut &&
+      s.latestVersion &&
+      isNewerVersion(s.currentVersion, s.latestVersion)
+    ) {
       // The pinned background agent never follows `latest` on its own — say so
       // plainly, or the user reasonably assumes auto-sync means auto-updated.
       lines.push(...updateNoticeLines(s.currentVersion, s.latestVersion));
