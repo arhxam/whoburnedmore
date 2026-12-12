@@ -193,7 +193,8 @@ public final class SettingsStore: ObservableObject {
         switch tool.lowercased() {
         case "claude": return providerClaude
         case "codex": return providerCodex
-        case "cursor": return providerCursor
+        // Grok Bot comes from the same Cursor sign-in and usage events.
+        case "cursor", "grokbot": return providerCursor
         case "copilot", "github copilot", "copilot-chat": return providerCopilot
         case "gemini", "gemini-cli": return providerGemini
         case "cline", "roo", "continue": return providerVscode

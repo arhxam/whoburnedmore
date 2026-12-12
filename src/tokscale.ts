@@ -2,9 +2,10 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import type { DailyUsageEntry } from "./shared.js";
+import { cursorEventTool, type DailyUsageEntry } from "./shared.js";
 import { plausibleUsageDate } from "./native/usage-date.js";
 import { estimateCostUSD } from "./pricing.js";
+import { sanitizeMachineLabel } from "./wire-sanitize.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -23,9 +24,9 @@ const execFileAsync = promisify(execFile);
  * tokscale's local Cursor cache (populated only if the user ran `tokscale cursor
  * sync` themselves) is read through the same graph call.
  *
- * Devin is special: its current per-session logs are read natively
- * (native/devin.ts); tokscale's devin clients only cover the legacy
- * `sessions.db` store, and collect.ts uses them only when no session logs exist.
+ * Devin is special: its default store, `sessions.db`, is read here, while its
+ * opt-in per-session `log.jsonl` store is read natively (native/devin.ts);
+ * collect.ts uses tokscale's devin rows only when no session logs exist.
  *
  * Always run with `--offline`: local data + cached pricing, no network request.
  */
@@ -92,6 +93,8 @@ export const TOKSCALE_EXCLUDED_CLIENTS: Readonly<Record<string, string>> = {
   antigravity: "ccusage",
   "antigravity-cli": "ccusage (antigravity)",
   "antigravity-extension": "ccusage (antigravity) — same conversations dir",
+  // Grok Build CLI. Grok Bot (`grokbot`) is not a tokscale client: it is
+  // metered on the Cursor account and split from Cursor's events by model id.
   grok: "ccusage",
   zcode: "ccusage",
   // DeepSeek Harness: ccusage reads it from 20.1 (not yet past our 7-day
@@ -318,5 +321,11 @@ export async function collectCursorViaTokscale(
   opts: Omit<RunTokscaleGraphOpts, "clientMap"> = {},
 ): Promise<DailyUsageEntry[]> {
   const res = await runTokscaleGraph({ ...opts, clientMap: { cursor: "cursor" } });
-  return res.entries;
+  // Grok Bot usage rides in Cursor's events under `grok-bot-*` / `sand-*`
+  // model ids; label it the same way the dashboard path does.
+  // Same rule as mapCursorEvents, including its wire-safe model guard.
+  return res.entries.map((e) => ({
+    ...e,
+    tool: sanitizeMachineLabel(e.model, "model", 128) === e.model ? cursorEventTool(e.model) : "cursor",
+  }));
 }

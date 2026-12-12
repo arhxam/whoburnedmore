@@ -361,7 +361,8 @@ export async function collectSlowTier(
   }
 
   const cursor = await cursorTask;
-  if (cursor.found) toolsFound.push("cursor");
+  // Cursor's events also carry Grok Bot (tool "grokbot", split by model id).
+  if (cursor.found) for (const tool of new Set(cursor.entries.map((e) => e.tool))) toolsFound.push(tool);
   toolsFound = [...new Set(toolsFound)];
   return { bySource, succeededSources, cursor: cursor.entries, sessions, toolsFound };
 }

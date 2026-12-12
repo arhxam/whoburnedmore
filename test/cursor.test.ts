@@ -44,6 +44,42 @@ describe("mapCursorEvents", () => {
     expect(blocks[0].totalTokens).toBeGreaterThan(0);
   });
 
+  it("files Grok Bot's grok-bot-* / sand-* models under tool grokbot, the rest under cursor", () => {
+    const { entries, blocks } = mapCursorEvents([
+      ...events,
+      // Model ids as stored in production (2026-12-04), with and without `product`.
+      { timestamp: "1781012410601", model: "grok-bot-default", product: "grok-bot",
+        tokenUsage: { inputTokens: 40, outputTokens: 10, totalCents: 25 } },
+      { timestamp: "1781012410602", model: "grok-bot-default",
+        tokenUsage: { inputTokens: 60, outputTokens: 0, totalCents: 0 } },
+      { timestamp: "1781012410603", model: "grok-bot-cua", tokenUsage: { inputTokens: 7 } },
+      { timestamp: "1781012410604", model: "sand-default", tokenUsage: { inputTokens: 3 } },
+      // A product tag alone does not move a normal model id (it would create a
+      // second key next to rows older CLIs already stored under cursor).
+      { timestamp: "1781012410605", model: "grok-4.7", product: "grok-bot",
+        tokenUsage: { inputTokens: 5 } },
+      // A model id the wire sanitizer would hash stays on cursor, matching what
+      // the API (which only sees the hash) does for older CLIs.
+      { timestamp: "1781012410606", model: "grok-bot (beta)", tokenUsage: { inputTokens: 2 } },
+    ]);
+    const byKey = Object.fromEntries(entries.map((e) => [`${e.tool}|${e.model}`, e]));
+    expect(Object.keys(byKey).sort()).toEqual([
+      "cursor|claude-opus-4-8-thinking-high",
+      "cursor|grok-4.7",
+      "cursor|grok-bot (beta)",
+      "grokbot|grok-bot-cua",
+      "grokbot|grok-bot-default",
+      "grokbot|sand-default",
+    ]);
+    expect(byKey["grokbot|grok-bot-default"].inputTokens).toBe(100);
+    expect(byKey["grokbot|grok-bot-default"].costUSD).toBeCloseTo(0.25, 4);
+    // Peak-hours blocks still count every event on the account.
+    const blockTokens = blocks.reduce((n, b) => n + b.totalTokens, 0);
+    const entryTokens = entries.reduce(
+      (n, e) => n + e.inputTokens + e.outputTokens + e.cacheCreationTokens + e.cacheReadTokens, 0);
+    expect(blockTokens).toBe(entryTokens);
+  });
+
   it("skips events without tokenUsage or timestamp", () => {
     expect(mapCursorEvents([{ model: "x" }]).entries).toEqual([]);
     expect(mapCursorEvents([{ tokenUsage: { inputTokens: 5 } }]).entries).toEqual([]);

@@ -399,7 +399,7 @@ struct ProvidersPane: View {
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Claude Code", isOn: $settings.providerClaude)
             Toggle("Codex", isOn: $settings.providerCodex)
-            Toggle("Cursor", isOn: $settings.providerCursor)
+            Toggle("Cursor (and Grok Bot)", isOn: $settings.providerCursor)
             Toggle("Copilot", isOn: $settings.providerCopilot)
             Toggle("Gemini", isOn: $settings.providerGemini)
             Toggle("Cline / Roo / Continue", isOn: $settings.providerVscode)
