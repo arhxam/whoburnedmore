@@ -139,6 +139,11 @@ export const SOURCES = [
   "antigravity",
   "grok",
   "zcode",
+  // DeepSeek Harness (`~/.dsh/sessions`, zstd JSONL), read by ccusage >= 20.1.
+  "dsh",
+  // AutoClaw (Z.ai) runs OpenClaw in its own home; one extra `ccusage openclaw`
+  // pass pointed at it (see collectAutoclaw).
+  "autoclaw",
 ] as const;
 
 function norm(n: unknown): number {
@@ -917,6 +922,54 @@ async function collectHermesHomes(
 }
 
 /**
+ * AutoClaw, Z.ai's desktop agent, runs the OpenClaw runtime in its own home
+ * (`~/.openclaw-autoclaw/agents/<id>/sessions/*.jsonl`). ccusage's OpenClaw
+ * reader only looks there when told to, so AutoClaw usage was never counted.
+ * Returns the directory to read, or null when there is nothing to do: no
+ * AutoClaw install, or the user's own OPENCLAW_DIR already includes it (the
+ * plain `openclaw` pass reads it then, and a second pass would double count).
+ */
+export function autoclawHome(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string | null {
+  const dir = join(home, ".openclaw-autoclaw");
+  if (!existsSync(dir)) return null;
+  const configured = (env.OPENCLAW_DIR ?? "")
+    .split(",")
+    .map((d) => d.trim())
+    .filter(Boolean);
+  let real = dir;
+  try {
+    real = realpathSync(dir);
+  } catch {
+    // keep the plain path
+  }
+  for (const d of configured) {
+    let r = d;
+    try {
+      r = realpathSync(d);
+    } catch {
+      // not a readable path; compare as written
+    }
+    if (r === real || d === dir) return null;
+  }
+  return dir;
+}
+
+/** AutoClaw's usage, via `ccusage openclaw` pointed at AutoClaw's home and tagged `autoclaw`. */
+async function collectAutoclaw(cmd: string, prefixArgs: string[]): Promise<DailyUsageEntry[]> {
+  const dir = autoclawHome();
+  if (!dir) return [];
+  const json = await runCcusage(
+    cmd,
+    [...prefixArgs, "openclaw", "daily", "--json", "--offline"],
+    { ...process.env, OPENCLAW_DIR: dir },
+  );
+  return json ? mapCcusageDaily("autoclaw", json) : [];
+}
+
+/**
  * Progress callback for the collection pipeline: invoked once per stage with the
  * number of stages completed, the total, and a short label for the stage just
  * started. Drives the CLI's loading bar; optional everywhere else.
@@ -1051,6 +1104,11 @@ export async function collectAll(
         return { source, mapped: [] as DailyUsageEntry[] };
       }
       const args = [...prefixArgs, source, "daily", "--json", "--offline"];
+      if (source === "autoclaw") {
+        const mapped = await collectAutoclaw(cmd, prefixArgs);
+        tick();
+        return { source, mapped };
+      }
       if (source === "hermes") {
         // One ccusage pass per Hermes profile; distinct stores, so rows that
         // share (date, model) are summed by dedupeDaily.
