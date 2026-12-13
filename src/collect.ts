@@ -36,6 +36,7 @@ import { loadLivePricing } from "./pricing-live.js";
 import {
   estimateCostUSD,
   floorCostAtListPrice,
+  LIST_PRICE_TOOLS,
   resolveModelPrice,
   tableCostUSD,
 } from "./pricing.js";
@@ -157,16 +158,6 @@ function normCost(n: unknown): number {
 }
 
 /**
- * Sources whose ccusage cost is derived from a token price table rather than
- * read from the agent's own billing record. When that table predates a model,
- * ccusage reports real tokens at $0; our shared table (refreshed from LiteLLM
- * each run) may already know the model, and for these a family-tier guess is
- * used as a last resort. Sources such as OpenCode record the provider's
- * actual charge: theirs is only filled when it is $0 (see repriceCcusageCost).
- */
-const PRICE_TABLE_COST_SOURCES: ReadonlySet<string> = new Set(["claude", "codex"]);
-
-/**
  * Correct a ccusage cost with the CLI's freshly loaded price table. ccusage
  * runs `--offline` with the price list bundled in its release, so a model newer
  * than that bundle comes back as $0 (or, inside a mixed Codex day, as a token-
@@ -184,7 +175,10 @@ export function repriceCcusageCost(
 ): number {
   const known = model.length > 0 && model !== "unknown";
   if (!known) return ccusageCostUSD > 0 ? ccusageCostUSD : 0;
-  if (!PRICE_TABLE_COST_SOURCES.has(tool)) {
+  // Price-table sources (LIST_PRICE_TOOLS: Claude, Codex) derive their
+  // ccusage cost from a token price table, so a model newer than that table
+  // comes back $0; for them a family-tier guess is the last resort.
+  if (!LIST_PRICE_TOOLS.has(tool)) {
     // Agents that record their own charge write $0 for a run their ChatGPT /
     // Claude / Copilot subscription covered (Hermes "included", OpenCode, Pi
     // on an OAuth plan). Fill only that $0 from the table (strict lookup, no
@@ -687,7 +681,7 @@ export function selectSourceEntries(
 ): DailyUsageEntry[] {
   if (source === "claude" && nativeReaderWon(native.claude))
     return native.claude.entries;
-  if (source === "codex") return ccusageEntries;
+  // Codex's native reader is diagnostics-only (see ccusageFallbackSources).
   return ccusageEntries;
 }
 
