@@ -101,6 +101,7 @@ export interface NativeTier {
 
 export async function collectNativeTier(
   env: NodeJS.ProcessEnv = process.env,
+  options: { firstPaint?: boolean } = {},
 ): Promise<NativeTier> {
   const cacheDir = burnbarCacheDir(env);
   const pricingKey = JSON.stringify([cacheDir, env.WHOBURNEDMORE_PRICING_OFFLINE, env.WHOBURNEDMORE_PRICING_URL]);
@@ -112,11 +113,13 @@ export async function collectNativeTier(
     };
     pricingRefreshes.set(pricingKey, pricing);
   }
-  await pricing.pending;
+  // A cold pricing download can take five seconds. Show local counts
+  // immediately, then recompute with live rates on the next watch cycle.
+  if (!options.firstPaint) await pricing.pending;
   const cache = (name: string) => join(cacheDir, `native-cache-${name}.json`);
 
   const [claude, fastCodex, cont, ...vscode] = await Promise.all([
-    collectFastClaude(env, cache("claude")).catch(() => EMPTY_NATIVE),
+    collectFastClaude(env, cache("claude"), !options.firstPaint).catch(() => EMPTY_NATIVE),
     collectFastCodex(env),
     collectContinue({ env, cachePath: cache("continue") }).catch(() => EMPTY_NATIVE),
     ...VSCODE_AGENTS.map((a) =>
@@ -141,11 +144,11 @@ export async function collectNativeTier(
     codexReplayAware,
     others: [...cont.entries, ...vscode.flatMap((r) => r.entries)],
     toolsFound,
-    partial: [claude, codex, cont, ...vscode].some((r) => r.timedOut === true),
+    partial: !codexReplayAware || [claude, codex, cont, ...vscode].some((r) => r.timedOut || r.permissionDenied),
   };
 }
 
-async function collectFastClaude(env: NodeJS.ProcessEnv, cachePath: string): Promise<NativeCollectResult> {
+async function collectFastClaude(env: NodeJS.ProcessEnv, cachePath: string, cacheAggregate: boolean): Promise<NativeCollectResult> {
   const roots = resolveClaudeProjectDirs(env);
   const key = JSON.stringify([roots, cachePath]);
   const fingerprint = await transcriptFingerprint(roots);
@@ -168,7 +171,7 @@ async function collectFastClaude(env: NodeJS.ProcessEnv, cachePath: string): Pro
   // polls should not deserialize and rewrite a potentially 128-MiB cache. A
   // permission-denied scan is complete apart from those files, so it is cached
   // too (the hour-long TTL bounds how long a later chmod goes unnoticed).
-  if (fingerprint !== null && (!value.timedOut || value.permissionDenied)) {
+  if (cacheAggregate && fingerprint !== null && (!value.timedOut || value.permissionDenied)) {
     claudeCache.set(key, { at: Date.now(), fingerprint, value });
   }
   return value;

@@ -18,6 +18,7 @@ struct CheckToggleStyle: ToggleStyle {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(configuration.isOn ? "On" : "Off")
     }
 }
 
@@ -49,6 +50,7 @@ struct PillPicker<T: Hashable>: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == option.value ? .isSelected : [])
             }
         }
     }
@@ -73,6 +75,7 @@ struct RadioList<T: Hashable>: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == option.value ? .isSelected : [])
             }
         }
     }

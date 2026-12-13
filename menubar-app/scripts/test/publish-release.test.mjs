@@ -32,3 +32,9 @@ test("uploads release notes and verifies the downloaded production pair", () => 
   assert.match(script, /verify-update-artifacts\.sh "\$PUBLISHED_DMG" "\$PUBLISHED_APPCAST"/);
   assert.match(script, /BURNBAR_CHECK_PUBLISHED_BUILD=0/);
 });
+
+test("Mac releases use the same app-only tag for publishing and Sparkle", async () => {
+  const generator = await readFile(new URL("../generate-appcast.sh", import.meta.url), "utf8");
+  assert.ok(script.includes('TAG="macos-v${VERSION}"'));
+  assert.ok(generator.includes('/releases/download/macos-v${VERSION}/'));
+});

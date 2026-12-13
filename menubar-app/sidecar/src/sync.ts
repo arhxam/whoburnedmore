@@ -45,7 +45,7 @@ import {
   mergeTiers,
 } from "./collector.js";
 
-const SIDECAR_CLI_VERSION = "burnbar-0.8.3";
+const SIDECAR_CLI_VERSION = "burnbar-0.8.4";
 
 function syncConfig(env: NodeJS.ProcessEnv) {
   return loadConfig(env.WHOBURNEDMORE_CONFIG_DIR);

@@ -30,7 +30,10 @@ describe("native daily leaderboard contract", () => {
     expect(islandSurface).toContain("profile.leaderboardContext");
     expect(islandSurface).toContain("profile.dailyLeader");
     expect(islandSurface).toContain('Text("Your rank")');
-    expect(islandSurface).toContain("Text(Formatters.compactTokens(day.tokens))");
+    expect(islandSurface).toContain("Text(day.tokens.formatted())");
+    expect(islandSurface).toContain("settings.showTools");
+    expect(islandSurface).toContain("settings.showWbm");
+    expect(islandSurface).toContain("settings.showBurn");
     expect(islandSurface).not.toContain('sectionLabel("Today by tool")');
     expect(app).toContain("state.iconName");
     expect(app).not.toContain("exclamationmark.triangle.fill");
@@ -116,7 +119,7 @@ describe("local app bundle data integrity", () => {
     expect(island).not.toContain('label: "Tightest"');
     expect(island).not.toContain('detail: "usage limit"');
     expect(island).toContain('label: "Last 7 days"');
-    expect(island).toContain('label: "Streak"');
+    expect(island).toContain('sectionLabel("Streak")');
     expect(island).toContain("model.streakDays");
     expect(island).toContain('return "start today"');
     expect(island).toContain('return "active days"');
@@ -162,7 +165,7 @@ describe("local app bundle data integrity", () => {
       readFile("project.yml", "utf8"),
       readFile("Sources/BurnBar/IslandSurfaceView.swift", "utf8"),
     ]);
-    expect(project).toContain("../web/src/app/apple-icon.png");
+    expect(project).toContain("Resources/apple-icon.png");
     expect(island).toContain("BurnBarBrandIcon.image");
     expect(island).not.toContain("Image(nsImage: NSApplication.shared.applicationIconImage)");
   });

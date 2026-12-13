@@ -14,6 +14,9 @@ public final class SettingsStore: ObservableObject {
             for key in Keys.all { defaults.removeObject(forKey: key) }
         }
         let didCompleteOnboarding = Self.bool(d, Keys.onboardingDone, false)
+        // Only migrate pre-slot installs. Finishing onboarding without opting
+        // in must never turn permissions on at the next launch.
+        let legacyPermissions = didCompleteOnboarding && d.object(forKey: Keys.menuBarItemCount) == nil
         textMode = MenuBarTextMode(rawValue: d.string(forKey: Keys.textMode) ?? "") ?? .sessionStatus
         // Metric slots. Explicit values win. A legacy user (only textMode stored)
         // migrates from it. Keep three remembered choices; a fresh install
@@ -103,7 +106,8 @@ public final class SettingsStore: ObservableObject {
         providerGemini = Self.bool(d, Keys.providerGemini, false)
         // Default: NO hero — just the clean rings row. The big summary ring is
         // opt-in (Settings → Popover → Primary).
-        primaryProvider = d.string(forKey: Keys.primaryProvider) ?? "none"
+        let primary = d.string(forKey: Keys.primaryProvider) ?? "none"
+        primaryProvider = ["provider:gemini", "provider:copilot"].contains(primary) ? "none" : primary
         warnThreshold = Self.normalizedWarnThreshold(Self.double(d, Keys.warnThreshold, 80))
         criticalThreshold = Self.normalizedCriticalThreshold(Self.double(d, Keys.criticalThreshold, 95))
         notifyThresholds = Self.bool(d, Keys.notifyThresholds, true)
@@ -116,9 +120,13 @@ public final class SettingsStore: ObservableObject {
         syncEnabled = Self.bool(d, Keys.syncEnabled, false)
         // Fresh installs must opt in. Completed v0.6 users retain the behavior
         // they already had so an update does not silently disable their limits.
-        claudeLimitsEnabled = Self.bool(d, Keys.claudeLimitsEnabled, didCompleteOnboarding)
-        notificationsEnabled = Self.bool(d, Keys.notificationsEnabled, didCompleteOnboarding)
+        claudeLimitsEnabled = Self.bool(d, Keys.claudeLimitsEnabled, legacyPermissions)
+        notificationsEnabled = Self.bool(d, Keys.notificationsEnabled, legacyPermissions)
         onboardingDone = didCompleteOnboarding
+        if legacyPermissions {
+            d.set(claudeLimitsEnabled, forKey: Keys.claudeLimitsEnabled)
+            d.set(notificationsEnabled, forKey: Keys.notificationsEnabled)
+        }
     }
 
     // MARK: published + persisted

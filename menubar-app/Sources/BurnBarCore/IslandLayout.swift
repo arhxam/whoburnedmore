@@ -42,7 +42,7 @@ public enum IslandLayoutCalculator {
     private static let notchTriggerExtension: CGFloat = 12
     private static let notchRevealExtension: CGFloat = 22
     private static let preferredExpandedWidth: CGFloat = 404
-    private static let preferredExpandedHeight: CGFloat = 590
+    private static let preferredExpandedHeight: CGFloat = 599
     private static let bottomMargin: CGFloat = 24
     private static let fallbackTopMargin: CGFloat = 6
 
@@ -69,7 +69,7 @@ public enum IslandLayoutCalculator {
             compactHeight,
             topEdge - (screen.visibleFrame.minY + bottomMargin)
         )
-        let expandedHeight = min(preferredExpandedHeight, availableHeight)
+        let expandedHeight = min(preferredExpandedHeight + (notch?.height ?? 0), availableHeight)
         let expandedSize = CGSize(width: expandedWidth, height: expandedHeight)
         let expandedFrame = topCenteredFrame(size: expandedSize, topEdge: topEdge, screen: screen.frame)
 

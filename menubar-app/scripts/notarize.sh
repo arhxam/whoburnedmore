@@ -8,6 +8,8 @@
 #        BURNBAR_NOTARY_KEY=~/.appstoreconnect/private_keys/AuthKey_XXXX.p8
 #        BURNBAR_NOTARY_KEY_ID=XXXX   BURNBAR_NOTARY_ISSUER=<issuer-uuid>
 #
+#   3. Existing asc CLI account: BURNBAR_ASC_PROFILE=<name>
+#
 # Apple-ID password flags are deliberately unsupported: they expose the secret
 # in the process argument list. Store credentials in Keychain instead.
 #
@@ -23,12 +25,15 @@ if [[ -n "${BURNBAR_NOTARY_PROFILE:-}" ]]; then
   CREDS=(--keychain-profile "$BURNBAR_NOTARY_PROFILE")
 elif [[ -n "${BURNBAR_NOTARY_KEY:-}" && -n "${BURNBAR_NOTARY_KEY_ID:-}" && -n "${BURNBAR_NOTARY_ISSUER:-}" ]]; then
   CREDS=(--key "$BURNBAR_NOTARY_KEY" --key-id "$BURNBAR_NOTARY_KEY_ID" --issuer "$BURNBAR_NOTARY_ISSUER")
+elif [[ -n "${BURNBAR_ASC_PROFILE:-}" ]]; then
+  command -v asc >/dev/null || { echo "App Store Connect CLI (asc) required" >&2; exit 2; }
 else
   cat >&2 <<'EOF'
 ERROR: no notarization credentials found.
 
 Set ONE of:
   • BURNBAR_NOTARY_PROFILE (a keychain profile from `notarytool store-credentials`)
+  • BURNBAR_ASC_PROFILE (an existing App Store Connect CLI profile)
   • BURNBAR_NOTARY_KEY + BURNBAR_NOTARY_KEY_ID + BURNBAR_NOTARY_ISSUER (API key)
 
 Apple-ID app-specific passwords are intentionally rejected because passing a
@@ -53,7 +58,16 @@ if [[ "$TARGET" == *.app ]]; then
 fi
 
 echo "==> submitting $SUBMIT to notary (this can take a few minutes)…"
-xcrun notarytool submit "$SUBMIT" "${CREDS[@]}" --wait
+if [[ ${#CREDS[@]} -gt 0 ]]; then
+  xcrun notarytool submit "$SUBMIT" "${CREDS[@]}" --wait
+else
+  result=$(asc --profile "$BURNBAR_ASC_PROFILE" notarization submit --file "$SUBMIT" --wait --output json)
+  printf '%s\n' "$result"
+  jq -e '(.data.attributes.status // .status // .attributes.status) == "Accepted"' <<<"$result" >/dev/null || {
+    echo "Apple did not accept $TARGET" >&2
+    exit 1
+  }
+fi
 
 echo "==> stapling $TARGET"
 xcrun stapler staple "$TARGET"

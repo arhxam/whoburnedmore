@@ -26,7 +26,7 @@ if [[ -n "$NOTES" ]]; then
   cp "$NOTES" "$STAGE/whoburnedmore.md"
 fi
 
-PREFIX="https://github.com/arhxam/whoburnedmore/releases/download/v${VERSION}/"
+PREFIX="https://github.com/arhxam/whoburnedmore/releases/download/macos-v${VERSION}/"
 ARGS=(
   --account "$ACCOUNT"
   --download-url-prefix "$PREFIX"

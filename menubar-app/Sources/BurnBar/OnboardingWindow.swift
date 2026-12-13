@@ -16,12 +16,12 @@ enum OnboardingWindow {
     static func showIfNeeded(model: AppModel, settings: SettingsStore) {
         guard !settings.onboardingDone, window == nil else { return }
         let hosting = NSHostingController(
-            rootView: OnboardingView().environmentObject(model).environmentObject(settings)
+            rootView: ScrollView { OnboardingView().environmentObject(model).environmentObject(settings) }
         )
         hosting.sizingOptions = []  // see DebugWindow: sizing negotiation loops
         let w = NSWindow(contentViewController: hosting)
         w.title = "Welcome to whoburnedmore"
-        w.setContentSize(NSSize(width: 520, height: 650))
+        w.setContentSize(NSSize(width: 520, height: min(630, (NSScreen.main?.visibleFrame.height ?? 700) - 48)))
         w.styleMask = [.titled, .closable]
         w.isReleasedWhenClosed = false
         let monitor = OnboardingCloseMonitor(settings: settings)
@@ -70,11 +70,13 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 BurnFlame(size: 20)
-                Text("whoburnedmore is watching your burn").font(.title2.weight(.bold))
+                Text("Your usage in the menu bar").font(.title2.weight(.bold))
             }
-            Text("AI tools found — live tracking is already running on-device:")
+            Text("Click the flame in the menu bar to see tokens, estimated cost and limits. Local tracking starts automatically.")
                 .foregroundStyle(.secondary)
 
+            Text(tools.contains(where: { $0.found }) ? "Detected on this Mac" : "No tool folders found yet. Open a coding tool to get started.")
+                .font(.headline)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), alignment: .leading)], alignment: .leading, spacing: 8) {
                 ForEach(tools, id: \.name) { tool in
                     HStack(spacing: 4) {
@@ -90,14 +92,14 @@ struct OnboardingView: View {
 
             Divider()
 
-            Text("Choose what whoburnedmore may do").font(.headline)
+            Text("Optional settings").font(.headline)
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("Launch at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, on in
                         LaunchAtLogin.set(on)
                         launchAtLogin = LaunchAtLogin.isEnabled
                     }
-                Text("Recommended for uninterrupted local history after a restart.")
+                Text("Start tracking automatically when you sign in to this Mac.")
                     .font(.caption).foregroundStyle(.secondary)
 
                 HStack {
@@ -109,13 +111,14 @@ struct OnboardingView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
+                NotificationAccessHint()
                 HStack {
                     Button(settings.claudeLimitsEnabled ? "Claude limits enabled ✓" : "Enable Claude limits") {
                         Task { await model.setClaudeLimitsEnabled(true) }
                     }
                     .buttonStyle(.borderedProminent).tint(.orange)
                     .disabled(settings.claudeLimitsEnabled)
-                    Text("Read-only Keychain access")
+                    Text("Use Claude Code’s Keychain sign-in")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("Codex limits are read locally from Codex session files and need no additional permission.")
@@ -125,16 +128,16 @@ struct OnboardingView: View {
                     get: { settings.syncEnabled },
                     set: { model.setLeaderboardSyncEnabled($0) }
                 ))
-                Text("Optional. Uploads token totals—not prompts or code—when you are signed in.")
+                Text("Shares usage totals when signed in. Prompts and code stay on your Mac.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
             Divider()
 
             Label {
-                Text("Optional: get ranked").font(.headline)
+                Text("Daily leaderboard").font(.headline)
             } icon: { Image(systemName: "trophy.fill").foregroundStyle(.orange) }
-            Text("See your live daily rank and nearby burners. whoburnedmore works without an account.")
+            Text("Compare usage with other developers or keep tracking locally.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("See the leaderboard ↗") {
@@ -159,6 +162,7 @@ struct OnboardingView: View {
                     OnboardingWindow.close()
                 }
                 .buttonStyle(.borderedProminent).tint(.orange)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)

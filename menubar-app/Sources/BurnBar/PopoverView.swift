@@ -227,7 +227,7 @@ struct MiniBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.09))
                 Capsule().fill(limitColor(percent, warn: settings.warnThreshold, critical: settings.criticalThreshold))
-                    .frame(width: max(3, geo.size.width * min(percent, 100) / 100))
+                    .frame(width: max(0, geo.size.width * min(percent, 100) / 100))
             }
         }
         .frame(height: 4)

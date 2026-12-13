@@ -139,6 +139,10 @@ test("requires every distributed version string to match the project version", (
     sidecarSync: 'const SIDECAR_CLI_VERSION = "burnbar-0.8.0";',
   };
   assert.doesNotThrow(() => validateReleaseVersionSources("0.8.0", matching));
+  const { webPage, campaign, ...standalone } = matching;
+  assert.doesNotThrow(() => validateReleaseVersionSources("0.8.0", { ...standalone, packageVersion: "0.8.0" }));
+  assert.throws(() => validateReleaseVersionSources("0.8.0", { ...standalone, packageVersion: "0.7.9" }), /native package/);
+  assert.throws(() => validateReleaseVersionSources("0.8.0", { ...standalone, webPage, packageVersion: "0.8.0" }), /campaign/);
   assert.throws(
     () => validateReleaseVersionSources("0.8.0", { ...matching, sidecarMain: 'const VERSION = "0.7.3";' }),
     /sidecar main.*0\.8\.0/i

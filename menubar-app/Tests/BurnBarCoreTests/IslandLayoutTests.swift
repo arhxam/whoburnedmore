@@ -19,7 +19,7 @@ final class IslandLayoutTests: XCTestCase {
         XCTAssertEqual(layout.compactFrame.height, 54)
         XCTAssertEqual(layout.compactFrame.midX, layout.notchFrame?.midX)
         XCTAssertEqual(layout.compactFrame.maxY, builtIn.frame.maxY)
-        XCTAssertEqual(layout.expandedFrame.height, 590)
+        XCTAssertEqual(layout.expandedFrame.height, 631)
         XCTAssertTrue(layout.hasNotch)
     }
 

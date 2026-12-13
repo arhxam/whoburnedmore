@@ -45,7 +45,6 @@ struct IslandSurfaceView: View {
         .environmentObject(settings)
         .environment(\.colorScheme, .dark)
         .contentShape(Rectangle())
-        .shadow(color: expanded ? .black.opacity(0.5) : .clear, radius: 24, x: 0, y: 14)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(expanded ? "whoburnedmore dashboard" : "whoburnedmore hover value")
         .animation(
@@ -81,23 +80,42 @@ struct IslandSurfaceView: View {
     private var expandedContent: some View {
         VStack(spacing: 0) {
             IslandHeader(model: model, onCollapse: onToggle)
-                .padding(.top, presentation.layout.hasNotch ? 32 : 4)
-                .frame(height: presentation.layout.hasNotch ? 88 : 60, alignment: .bottom)
-
-            Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
-
+                .padding(.top, presentation.layout.notchFrame?.height ?? 4)
+            Divider()
             if renderStatic {
-                IslandDashboard(model: model, settings: settings)
-                    .frame(maxWidth: .infinity, alignment: .top)
+                dashboard.fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: .infinity, alignment: .top).clipped()
             } else {
-                ScrollView {
-                    IslandDashboard(model: model, settings: settings)
-                        .frame(maxWidth: .infinity, alignment: .top)
-                }
-                .scrollIndicators(.hidden)
+                ScrollView { dashboard }
             }
+            Divider()
+            HStack(spacing: 16) {
+                Button { openSettings(nil) } label: { Label("Settings", systemImage: "gearshape") }
+                    .keyboardShortcut(",")
+                Spacer()
+                Button {
+                    let web = ProcessInfo.processInfo.environment["WHOBURNEDMORE_WEB"] ?? "https://whoburnedmore.com"
+                    if let url = URL(string: web) { NSWorkspace.shared.open(url) }
+                } label: { Label("Website", systemImage: "arrow.up.right") }
+                Button { NSApp.terminate(nil) } label: {
+                    Image(systemName: "power").frame(width: 24, height: 24)
+                }
+                .help("Quit whoburnedmore").accessibilityLabel("Quit whoburnedmore")
+            }
+            .buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+            .padding(.horizontal, 20).frame(height: 44)
         }
         .clipShape(IslandBackground(hasNotch: presentation.layout.hasNotch))
+    }
+
+    private var dashboard: some View {
+        IslandDashboard(model: model, settings: settings, openSettings: openSettings)
+            .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private func openSettings(_ pane: SettingsRootView.Pane?) {
+        onToggle()
+        SettingsWindow.show(model: model, settings: settings, pane: pane)
     }
 }
 
@@ -105,437 +123,431 @@ private struct IslandHeader: View {
     @ObservedObject var model: AppModel
     let onCollapse: () -> Void
 
-    var body: some View {
-        HStack(spacing: 11) {
-            Image(nsImage: BurnBarBrandIcon.image)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 38, height: 38)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityLabel("whoburnedmore")
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("whoburnedmore")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
-                    Circle().fill(Color.green).frame(width: 5, height: 5)
-                    Text("live")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.green)
-                        .textCase(.uppercase)
-                        .tracking(0.6)
-                }
-                Text(headerDetail)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            Button(action: onCollapse) {
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 11, weight: .bold))
-                    .frame(width: 30, height: 30)
-                    .background(Color.white.opacity(0.09), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Close whoburnedmore")
-            .accessibilityLabel("Close whoburnedmore")
+    private var status: (String, Color) {
+        switch model.collectionState {
+        case .starting: return ("Reading local usage…", .secondary)
+        case .refreshing: return ("Refreshing usage…", .secondary)
+        case .partial: return ("Some usage is unavailable", .orange)
+        case .unavailable: return (model.summary == nil ? "Collector unavailable" : "Showing last known usage", .orange)
+        case .live:
+            let time = model.lastUpdatedAt?.formatted(date: .omitted, time: .standard) ?? "now"
+            return ("Local usage · checked \(time)", .green)
         }
-        .padding(.horizontal, 16)
-        .frame(height: 56)
     }
 
-    private var headerDetail: String {
-        if model.collecting { return "updating local usage…" }
-        guard let date = model.lastUpdatedAt else { return "starting local collectors…" }
-        return "updated \(date.formatted(date: .omitted, time: .shortened))"
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: BurnBarBrandIcon.image)
+                .resizable().interpolation(.high).frame(width: 34, height: 34)
+                .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("whoburnedmore").font(.system(size: 15, weight: .semibold))
+                HStack(spacing: 5) {
+                    Circle().fill(status.1).frame(width: 6, height: 6)
+                    Text(status.0).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            Button { model.refreshNow() } label: {
+                Image(systemName: "arrow.clockwise").frame(width: 28, height: 28)
+            }
+            .disabled(model.collecting).help("Refresh usage").accessibilityLabel("Refresh usage")
+            .keyboardShortcut("r")
+            Button(action: onCollapse) {
+                Image(systemName: "chevron.up").frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.1), in: Circle())
+            }
+            .help("Close dashboard").accessibilityLabel("Close dashboard")
+        }
+        .buttonStyle(.plain).padding(.horizontal, 18).frame(height: 60)
     }
 }
 
 private struct IslandDashboard: View {
     @ObservedObject var model: AppModel
     @ObservedObject var settings: SettingsStore
+    let openSettings: (SettingsRootView.Pane?) -> Void
+    @State private var showModels = false
+    @State private var showRanks = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            overview
-
-            if let summary = model.summary {
-                IslandBurnChart(days: summary.days)
-                    .frame(height: 90)
-            } else {
-                chartPlaceholder
-            }
-
-            if settings.showLimits {
-                limitsSection
-            }
-
-            leaderboardSection
-
-            Spacer(minLength: 0)
-
-            footer
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 12)
-    }
-
-    private var chartPlaceholder: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            sectionLabel("Daily burn")
-            HStack(spacing: 3) {
-                ForEach(0..<14, id: \.self) { index in
-                    Capsule()
-                        .fill(Color.white.opacity(index == 13 ? 0.16 : 0.07))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: CGFloat(5 + (index % 4) * 4))
+        VStack(alignment: .leading, spacing: 14) {
+            if settings.showBurn {
+                if let summary = model.summary {
+                    overview(summary)
+                    IslandBurnChart(days: summary.days)
+                } else {
+                    Label(model.collectionFailed ? "Refresh to retry local tracking." : "Reading usage from your tools…",
+                          systemImage: "chart.bar.fill")
+                        .foregroundStyle(.secondary).frame(height: 66)
                 }
             }
-            .frame(height: 44, alignment: .bottom)
-            Text("Collecting the last 14 days…")
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundStyle(.tertiary)
+            if settings.showLimits {
+                if settings.showBurn { Divider() }
+                limitsSection
+            }
+            if settings.showTools {
+                if settings.showBurn || settings.showLimits { Divider() }
+                toolsSection
+            }
+            if settings.showWbm {
+                if settings.showBurn || settings.showLimits || settings.showTools { Divider() }
+                leaderboardSection
+            }
+            if !settings.showBurn && !settings.showLimits && !settings.showTools && !settings.showWbm {
+                Text("All dashboard sections are hidden.").foregroundStyle(.secondary)
+                Button("Choose sections") { openSettings(.popover) }
+            }
         }
-        .frame(height: 90, alignment: .top)
+        .padding(.horizontal, 20).padding(.vertical, 16)
     }
 
-    private var overview: some View {
-        HStack(alignment: .top, spacing: 0) {
-            metricColumn(
-                label: "Today",
-                value: model.summary.map { Formatters.compactTokens($0.today.totalTokens) } ?? "—",
-                detail: model.summary.map { Formatters.usd($0.today.costUSD) } ?? "collecting"
-            )
-            divider
-            metricColumn(
-                label: "Last 7 days",
-                value: model.summary.map { Formatters.compactTokens($0.week.totalTokens) } ?? "—",
-                detail: model.summary.map { Formatters.usd($0.week.costUSD) } ?? "collecting"
-            )
-            divider
-            metricColumn(
-                label: "Streak",
-                value: streakValue,
-                detail: streakDetail,
-                color: model.streakDays > 0 ? .orange : .secondary
-            )
+    private func overview(_ summary: Summary) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            metricColumn(label: "Today", totals: summary.today)
+            metricColumn(label: "Last 7 days", totals: summary.week)
+            if settings.showStreak {
+                VStack(alignment: .trailing, spacing: 3) {
+                    sectionLabel("Streak")
+                    HStack(spacing: 4) {
+                        if model.streakDays > 0 { BurnFlame(size: 16) }
+                        Text("\(model.streakDays)\(model.streakDays == summary.days.count && model.streakDays > 0 ? "+" : "")")
+                            .font(.system(size: 23, weight: .semibold, design: .rounded))
+                    }
+                    Text(streakDetail).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
-        .frame(height: 62)
-    }
-
-    private var streakValue: String {
-        guard model.summary != nil else { return "—" }
-        return "\(model.streakDays)d"
     }
 
     private var streakDetail: String {
-        guard model.summary != nil else { return "collecting" }
         if model.streakDays == 0 { return "start today" }
         if model.streakDays == 1 { return "active day" }
         return "active days"
     }
 
-    private var divider: some View {
-        Rectangle().fill(Color.white.opacity(0.09)).frame(width: 1).padding(.vertical, 5)
-    }
-
-    private func metricColumn(label: String, value: String, detail: String, color: Color = .white) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label.uppercased())
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .tracking(0.5)
-            Text(value)
-                .font(.system(size: 21, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(color)
-            Text(detail)
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundStyle(.tertiary)
+    private func metricColumn(label: String, totals: TotalsLine) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            sectionLabel(label)
+            Text(Formatters.compactTokens(totals.totalTokens))
+                .font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .accessibilityLabel("\(totals.totalTokens.formatted()) tokens")
+            Text("Est. \(Formatters.usd(totals.costUSD))")
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
+        .help("\(totals.totalTokens.formatted()) tokens · estimated API cost, not a bill")
     }
 
-    @ViewBuilder
     private var limitsSection: some View {
-        let limits = Array(model.providerLimits.prefix(3))
-        VStack(alignment: .leading, spacing: 7) {
-            sectionLabel("Limits")
+        let limits = model.providerLimits
+        let primary = ProviderLimits.hero(from: limits, choice: PrimaryChoice(rawValue: settings.primaryProvider))
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                sectionLabel("Limits used")
+                if settings.showStatusDot { StatusDots() }
+                Spacer()
+                Text("Resets in").font(.caption).foregroundStyle(.secondary)
+                Button("Manage") { openSettings(.providers) }.buttonStyle(.plain).font(.caption)
+                    .foregroundStyle(.secondary).frame(width: 111, alignment: .trailing)
+            }
             if limits.isEmpty {
-                Text("Provider limits are still loading")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                ForEach(limits) { provider in
-                    let percent = provider.headline?.percent
-                    HStack(spacing: 8) {
-                        ProviderMark(id: provider.id, size: 15)
-                        Text(provider.name).font(.callout.weight(.medium))
-                        Text(provider.headline?.label ?? "usage")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(Formatters.percent(percent) ?? provider.headline?.note ?? "—")
-                            .font(.callout.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(limitColor(percent, warn: settings.warnThreshold, critical: settings.criticalThreshold))
-                    }
-                    .frame(height: 24)
+                if settings.providerClaude && !settings.claudeLimitsEnabled {
+                    Button("Set up Claude limits…") { openSettings(.general) }
+                        .buttonStyle(.plain).foregroundStyle(.orange).font(.callout)
+                } else {
+                    Text("No active usage windows from visible providers.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            if let primary { WindowRow(provider: primary, pinned: true) }
+            ForEach(limits.filter { $0.id != primary?.id }) { provider in
+                WindowRow(provider: provider, pinned: false)
             }
         }
     }
 
-    @ViewBuilder
-    private var leaderboardSection: some View {
+    private var toolsSection: some View {
+        let rows = model.summary?.byToolToday.filter { settings.providerEnabled($0.tool) } ?? []
+        let models = model.summary?.topModelsToday ?? []
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionLabel("Tools today")
+                Spacer()
+                if !models.isEmpty {
+                    Button {
+                        showModels.toggle()
+                    } label: {
+                        Text(showModels ? "Hide models" : "Top models")
+                        Image(systemName: showModels ? "chevron.up" : "chevron.down")
+                    }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                    .help("Top models across all tools today")
+                }
+            }
+            if rows.isEmpty {
+                if model.summary == nil {
+                    Text(model.collectionFailed ? "Local usage unavailable" : "Looking for tools…")
+                } else if model.summary?.byToolToday.isEmpty == true {
+                    Text("Use a coding tool to see today’s breakdown.")
+                } else {
+                    Button("Show hidden providers…") { openSettings(.providers) }.buttonStyle(.plain)
+                }
+            }
+            ForEach(rows) { row in
+                HStack(spacing: 8) {
+                    ProviderMark(id: row.tool, size: 14)
+                    Text(AppModel.prettyProvider(row.tool)).foregroundStyle(.primary).lineLimit(1)
+                    Spacer()
+                    Text(Formatters.usd(row.costUSD)).foregroundStyle(.secondary)
+                    Text(Formatters.compactTokens(row.tokens)).fontWeight(.medium)
+                        .frame(minWidth: 60, alignment: .trailing)
+                }
+                .monospacedDigit()
+                .help("\(row.tokens.formatted()) tokens · estimated \(Formatters.usd(row.costUSD))")
+            }
+            if showModels {
+                sectionLabel("Top models · all tools")
+                ForEach(models) { row in
+                    HStack {
+                        Text(row.model).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(Formatters.compactTokens(row.tokens)).monospacedDigit()
+                    }.foregroundStyle(.secondary)
+                }
+            }
+        }.font(.callout)
+    }
+
+    @ViewBuilder private var leaderboardSection: some View {
         switch model.wbmState {
         case .ready(let profile):
-            Button {
-                if let url = WbmClient.profileURL() { NSWorkspace.shared.open(url) }
-            } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        sectionLabel("Today’s leaderboard")
-                        Spacer()
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    leaderboardSummary(profile)
-
-                    VStack(spacing: 0) {
-                        ForEach(Array(profile.leaderboardContext.prefix(5))) { row in
-                            leaderboardRow(row, currentHandle: profile.handle)
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        case .offline(let handle):
             VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("Today’s leaderboard")
-                HStack(spacing: 9) {
-                    Image(systemName: "wifi.slash")
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Leaderboard unavailable")
-                            .font(.callout.weight(.semibold))
-                        Text("@\(handle) · your local usage is still updating")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(height: 46)
-            }
-        case .signedInSyncOff(let handle):
-            Button {
-                if !settings.syncEnabled { model.setLeaderboardSyncEnabled(true) }
-            } label: {
-                VStack(alignment: .leading, spacing: 8) {
+                HStack {
                     sectionLabel("Today’s leaderboard")
-                    HStack(spacing: 9) {
-                        Image(systemName: "person.crop.circle.badge.checkmark")
-                            .foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(WbmClient.signedInTitle(handle))
-                                .font(.callout.weight(.semibold))
-                            Text(settings.syncEnabled ? "Leaderboard sync is on." : "Turn on leaderboard sync")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .frame(height: 46)
+                    Spacer()
+                    syncControl
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(settings.syncEnabled ? "Leaderboard sync is on" : "Turn on leaderboard sync")
+                Button { showRanks.toggle() } label: {
+                    HStack {
+                        Text("Your rank")
+                        Text(profile.dailyRank.map { "#\($0)" } ?? "Unranked").bold().foregroundStyle(.orange)
+                        Spacer()
+                        if let leader = profile.dailyLeader { Text("Leader  @\(leader.handle)").lineLimit(1) }
+                        Image(systemName: showRanks ? "chevron.up" : "chevron.down")
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if settings.showRival, let gap = profile.nextRankGap {
+                    Text("@\(gap.handle) is \(Formatters.compactTokens(gap.tokens)) tokens ahead")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if showRanks {
+                    ForEach(profile.leaderboardContext) { row in
+                        HStack {
+                            Text("#\(row.rank)").frame(minWidth: 30, alignment: .leading)
+                            Text("@\(row.handle)").lineLimit(1)
+                            Spacer()
+                            Text(Formatters.compactTokens(row.todayTokens))
+                        }
+                        .monospacedDigit().foregroundStyle(row.id == profile.handle.lowercased() ? Color.orange : .secondary)
+                    }
+                    Button("Open my profile") {
+                        if let url = WbmClient.profileURL() { NSWorkspace.shared.open(url) }
+                    }
+                }
+            }.font(.callout)
         case .noAccount:
-            Button {
-                SettingsWindow.show(model: model, settings: settings, pane: .account)
-            } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionLabel("Today’s leaderboard")
-                    HStack(spacing: 9) {
-                        Image(systemName: "person.crop.circle.badge.plus")
-                            .foregroundStyle(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Connect your account")
-                                .font(.callout.weight(.semibold))
-                            Text("See your daily rank and today’s top burners")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .frame(height: 46)
+            accountRow(model.signInCleared ? "Sign-in expired" : "Daily leaderboard",
+                       detail: model.signInCleared ? "Reconnect to resume syncing" : "Connect an account to see your rank")
+        case .signedInSyncOff(let handle):
+            accountRow(WbmClient.signedInTitle(handle), detail: settings.syncEnabled ? "Checking your rank…" : "Leaderboard sync is off")
+        case .offline(let handle):
+            HStack {
+                Text("@\(handle) · Leaderboard offline").lineLimit(1)
+                Spacer()
+                Button("Retry") { Task { await model.refreshRemote() } }
+            }
+        }
+    }
+
+    private func accountRow(_ title: String, detail: String) -> some View {
+        Button { openSettings(.account) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "trophy.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.callout.weight(.medium)).lineLimit(1)
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Open Account settings")
-        }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 
-    private func leaderboardSummary(_ profile: WbmProfile) -> some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Your rank")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                    .tracking(0.5)
-                Text(profile.dailyRank.map { "#\($0)" } ?? "—")
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                Text("@\(profile.handle)")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+    @ViewBuilder private var syncControl: some View {
+        HStack(spacing: 6) {
+            switch model.leaderboardSyncState {
+            case .syncing: Text("Syncing…")
+            case .failed(let message): Text(message).foregroundStyle(.orange)
+            case .synced(let time): Text(time.formatted(date: .omitted, time: .shortened))
+            case .waiting: Text("Waiting")
+            case .off: Text("Off")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Sync now") { Task { await model.syncLeaderboardNow() } }
+                .buttonStyle(.plain).foregroundStyle(.orange)
+                .disabled(model.leaderboardSyncState == .syncing)
+        }.font(.caption).foregroundStyle(.secondary)
+    }
+}
 
-            Rectangle()
-                .fill(Color.white.opacity(0.09))
-                .frame(width: 1, height: 47)
-                .padding(.horizontal, 12)
+private func sectionLabel(_ text: String) -> some View {
+    Text(text.uppercased()).font(.system(size: 10, weight: .semibold))
+        .tracking(0.7).foregroundStyle(.secondary)
+}
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Today’s leader")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                    .tracking(0.5)
-                Text(profile.dailyLeader.map { "@\($0.handle)" } ?? "No leader yet")
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                Text(profile.dailyLeader.map { Formatters.compactTokens($0.todayTokens) } ?? "0 tokens")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.orange)
+private struct WindowRow: View {
+    @EnvironmentObject private var settings: SettingsStore
+    let provider: ProviderLimit
+    let pinned: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        let main = provider.busiestWindow ?? provider.headline
+        let more = provider.metrics.filter { $0.id != main?.id }
+        VStack(alignment: .leading, spacing: 7) {
+            if let main {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 7) {
+                        ProviderChip(id: provider.id)
+                        Text(provider.name).fontWeight(.medium).lineLimit(1)
+                        if pinned { Image(systemName: "pin.fill").foregroundStyle(.orange) }
+                        metric(main)
+                        if !more.isEmpty {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .allowsHitTesting(!more.isEmpty)
+                .help(more.isEmpty ? provider.name : (expanded ? "Hide other windows" : "Show all windows and balances"))
+                if settings.showForecast, let hit = main.capBeforeReset(at: Date()), hit.timeIntervalSinceNow < 43200 {
+                    Text("At this pace, limit around \(hit.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption).foregroundStyle(.orange).padding(.leading, 27)
+                }
+                if expanded {
+                    ForEach(more) { item in
+                        HStack(spacing: 7) { metric(item) }
+                            .padding(.leading, 27).padding(.trailing, 16)
+                    }
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: 56)
+        .font(.callout)
     }
 
-    private func leaderboardRow(_ row: WbmLeaderboardEntry, currentHandle: String) -> some View {
-        let isCurrent = row.handle.caseInsensitiveCompare(currentHandle) == .orderedSame
-        return HStack(spacing: 8) {
-            Text("#\(row.rank)")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(row.rank == 1 ? .orange : .secondary)
-                .frame(width: 27, alignment: .leading)
-            Text("@\(row.handle)")
-                .font(.system(size: 11, weight: isCurrent ? .bold : .medium, design: .rounded))
-                .lineLimit(1)
-            if isCurrent {
-                Text("YOU")
-                    .font(.system(size: 7, weight: .bold))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color.orange, in: Capsule())
-            }
-            Spacer(minLength: 6)
-            Text(Formatters.compactTokens(row.todayTokens))
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(isCurrent ? .white : .secondary)
+    @ViewBuilder private func metric(_ item: ProviderMetric) -> some View {
+        Text(item.label).foregroundStyle(.secondary).lineLimit(1)
+        Spacer(minLength: 0)
+        if let reset = item.reset {
+            LiveResetCountdown(reset: reset).font(.caption).foregroundStyle(.secondary)
+                .help("Resets \(reset.formatted())").accessibilityLabel("Resets in \(Formatters.countdown(to: reset))")
         }
-        .frame(height: 22)
-        .padding(.horizontal, 6)
-        .background(isCurrent ? Color.white.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private var footer: some View {
-        HStack(spacing: 14) {
-            Text("Local-first")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.tertiary)
-            Spacer()
-            Button {
-                let web = ProcessInfo.processInfo.environment["WHOBURNEDMORE_WEB"] ?? "https://whoburnedmore.com"
-                if let url = URL(string: web) { NSWorkspace.shared.open(url) }
-            } label: { Image(systemName: "globe") }
-                .buttonStyle(.plain).help("Open whoburnedmore.com")
-            Button { SettingsWindow.show(model: model, settings: settings) } label: { Image(systemName: "gearshape") }
-                .buttonStyle(.plain).help("Settings")
-            Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
-                .buttonStyle(.plain).help("Quit whoburnedmore")
+        if let percent = item.percent {
+            MiniBar(percent: percent).frame(width: 50)
+            Text(Formatters.percent(percent) ?? "—")
+                .fontWeight(.semibold).monospacedDigit().frame(width: 36, alignment: .trailing)
+                .foregroundStyle(limitColor(percent, warn: settings.warnThreshold, critical: settings.criticalThreshold))
+        } else {
+            Text(item.note ?? "Unavailable").lineLimit(1)
         }
-        .foregroundStyle(.secondary)
-        .frame(height: 24)
-    }
-
-    private func sectionLabel(_ text: String) -> some View {
-        Text(text.uppercased())
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .tracking(0.6)
     }
 }
 
 private struct IslandBurnChart: View {
     let days: [DayPoint]
+    @State private var cost = false
+    @State private var hovered: String?
+    @State private var selected: String?
+
+    private var focus: DayPoint? {
+        days.first { $0.date == (hovered ?? selected) } ?? days.last
+    }
+
+    private func amount(_ day: DayPoint) -> Double {
+        cost ? day.costUSD : Double(day.tokens)
+    }
+
+    private func dateLabel(_ day: DayPoint) -> String {
+        if day.date == days.last?.date { return "Today" }
+        let parts = day.date.split(separator: "-")
+        guard parts.count == 3, let month = Int(parts[1]), (1...12).contains(month),
+              let number = Int(parts[2]) else { return day.date }
+        return "\(Calendar.current.shortMonthSymbols[month - 1]) \(number)"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let peak = max(days.map(amount).max() ?? 0, 0.01)
+        VStack(spacing: 8) {
             HStack {
-                Text("14-DAY BURN")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .tracking(0.6)
+                sectionLabel("14 days")
                 Spacer()
-                Text("TOKENS / DAY")
-                    .font(.system(size: 8, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-            }
-
-            GeometryReader { geo in
-                let maxTokens = max(days.map(\.tokens).max() ?? 1, 1)
-                let gap: CGFloat = 3
-                let width = max(2, (geo.size.width - gap * CGFloat(max(days.count - 1, 0))) / CGFloat(max(days.count, 1)))
-                HStack(alignment: .bottom, spacing: gap) {
-                    ForEach(days, id: \.date) { day in
-                        VStack(spacing: 2) {
-                            Text(Formatters.compactTokens(day.tokens))
-                                .font(.system(size: 6, weight: .semibold, design: .monospaced))
-                                .tracking(-0.25)
-                                .foregroundStyle(day.date == days.last?.date ? Color.orange : Color.secondary)
-                                .lineLimit(1)
-                                .allowsTightening(true)
-                                .minimumScaleFactor(0.65)
-                                .frame(width: width)
-
-                            ZStack(alignment: .bottom) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.045))
-                                Capsule()
-                                    .fill(day.date == days.last?.date ? Color.orange : Color.orange.opacity(0.31))
-                                    .frame(height: max(3, 42 * CGFloat(day.tokens) / CGFloat(maxTokens)))
-                            }
-                            .frame(width: width, height: 42)
-
-                            Text(String(day.date.suffix(2)))
-                                .font(.system(size: 6.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .help("\(day.date): \(day.tokens.formatted()) tokens")
-                        .accessibilityLabel("\(day.date), \(day.tokens) tokens")
-                    }
+                HStack(spacing: 2) {
+                    choice("Tokens", dollars: false)
+                    choice("Est. cost", dollars: true)
                 }
-                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(2).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+            }
+            HStack(alignment: .bottom, spacing: 0) {
+                ForEach(days, id: \.date) { day in
+                    let active = focus?.date == day.date
+                    let height = max(0, amount(day)) / peak * 52
+                    Button { selected = selected == day.date ? nil : day.date } label: {
+                        VStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(active ? Color.orange : Color.orange.opacity(0.5))
+                                .frame(height: max(2, height))
+                                .opacity(height > 0 ? 1 : 0.4)
+                                .padding(.horizontal, 3)
+                                .frame(height: 52, alignment: .bottom)
+                            Text(String(day.date.suffix(2)))
+                                .font(.system(size: 10, weight: .medium)).monospacedDigit()
+                                .foregroundStyle(active ? Color.orange : .secondary)
+                        }.frame(maxWidth: .infinity).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hovered = day.date }
+                        else if hovered == day.date { hovered = nil }
+                    }
+                    .accessibilityLabel("\(day.date), \(day.tokens.formatted()) tokens, estimated \(Formatters.usd(day.costUSD))")
+                }
+            }
+            if let day = focus {
+                HStack(spacing: 4) {
+                    Text(dateLabel(day)).foregroundStyle(.orange)
+                    Spacer()
+                    Text(day.tokens.formatted())
+                    Text("tokens  ·  Est. \(Formatters.usd(day.costUSD))").foregroundStyle(.secondary)
+                }
+                .monospacedDigit().font(.caption).lineLimit(1).minimumScaleFactor(0.85)
             }
         }
-        .accessibilityLabel("14-day token burn")
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Color(white: 0.085), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func choice(_ title: String, dollars: Bool) -> some View {
+        Button { cost = dollars } label: {
+            Text(title).font(.caption.weight(.medium))
+                .foregroundStyle(cost == dollars ? .primary : .secondary)
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(Color.white.opacity(cost == dollars ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(cost == dollars ? .isSelected : [])
     }
 }
 

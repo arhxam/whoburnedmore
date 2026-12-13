@@ -91,7 +91,7 @@ struct SettingsRootView: View {
     enum Pane: String, CaseIterable {
         case general = "General"
         case menubar = "Menu bar"
-        case popover = "Popover"
+        case popover = "Dashboard"
         case providers = "Providers"
         case notifications = "Notifications"
         case account = "Account"
@@ -120,6 +120,7 @@ struct SettingsRootView: View {
 
     /// Verification aid: preselect a pane for screenshots.
     private static func paneFromEnvironment() -> Pane {
+        if ProcessInfo.processInfo.environment["BURNBAR_SETTINGS_PANE"]?.lowercased() == "popover" { return .popover }
         if let raw = ProcessInfo.processInfo.environment["BURNBAR_SETTINGS_PANE"],
            let p = Pane.allCases.first(where: { $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "") == raw.lowercased() }) {
             return p
@@ -163,7 +164,7 @@ struct SettingsRootView: View {
             } else {
                 ScrollView {
                     paneContent
-                }
+                }.id(pane)
             }
         }
         .frame(minWidth: 720, minHeight: 520)
@@ -231,7 +232,7 @@ struct GeneralPane: View {
                     LaunchAtLogin.set(on)
                     launchAtLogin = LaunchAtLogin.isEnabled
                 }
-            Text("Off by default. Enable it to keep token history continuous after a Mac restart.")
+            Text("Open whoburnedmore automatically when you sign in to this Mac.")
                 .font(.caption).foregroundStyle(.secondary)
 
             SectionHeader("Updates")
@@ -262,7 +263,8 @@ struct GeneralPane: View {
                 get: { settings.notificationsEnabled },
                 set: { model.setNotificationsEnabled($0) }
             ))
-            Text("Codex limits are read locally and need no additional permission.")
+            NotificationAccessHint()
+            Text("Codex limits come from local session files.")
                 .font(.caption).foregroundStyle(.secondary)
 
             SectionHeader("Refresh")
@@ -273,7 +275,7 @@ struct GeneralPane: View {
                     selection: $settings.limitsRefreshSeconds
                 )
             }
-            Text("Burn data is real-time (file watching) — no polling needed. Limits also refresh on wake and when you open the popover.")
+            Text("Local usage updates as files change. Claude limits also refresh on wake and when you open the dashboard.")
                 .font(.caption).foregroundStyle(.secondary)
 
             SectionHeader("Leaderboard sync")
@@ -281,7 +283,7 @@ struct GeneralPane: View {
                 get: { settings.syncEnabled },
                 set: { model.setLeaderboardSyncEnabled($0) }
             ))
-            Text("Updates while agents run (at most twice a minute) using your existing sign-in. Off = no usage is sent and no leaderboard data is fetched; local provider-limit checks keep their own settings.")
+            Text("Shares usage totals while you work, up to twice a minute. Turning this off stops leaderboard uploads and rank checks from this app. CLI sync is separate.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -384,37 +386,40 @@ struct PopoverPane: View {
     @EnvironmentObject private var settings: SettingsStore
 
     private let providers: [(String, String)] = [
-        ("tightest", "Highest usage (auto)"), ("none", "None — just the rings"),
+        ("tightest", "Highest usage (auto)"), ("none", "Default order"),
         ("provider:claude", "Claude"), ("provider:codex", "Codex"),
-        ("provider:cursor", "Cursor"), ("provider:copilot", "Copilot"), ("provider:gemini", "Gemini"),
+        ("provider:cursor", "Cursor"),
     ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("This whole panel is yours — turn any section off, pick which providers show, and choose what leads. Nothing here is fixed.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-
-            SectionHeader("Primary — the big ring on top")
-            Picker("", selection: $settings.primaryProvider) {
-                ForEach(providers, id: \.0) { Text($0.1).tag($0.0) }
-            }
-            .labelsHidden().frame(maxWidth: 260)
-            Text("Pin one provider as a large hero ring, let it auto-follow the most-used window, or drop it for a clean row of rings.")
-                .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-
-            SectionHeader("Sections — changes apply instantly")
-            Toggle("Limits (rings + per-provider detail)", isOn: $settings.showLimits)
-            Toggle("↳ pace forecast lines (\"cap ~6:40 PM\")", isOn: $settings.showForecast)
-                .padding(.leading, 18).disabled(!settings.showLimits)
-            Toggle("↳ provider service-status dot", isOn: $settings.showStatusDot)
-                .padding(.leading, 18).disabled(!settings.showLimits)
-            Toggle("Burn (today / week / 14-day sparkline)", isOn: $settings.showBurn)
-            Toggle("↳ day streak", isOn: $settings.showStreak)
-                .padding(.leading, 18).disabled(!settings.showBurn)
-            Toggle("Top tools + models", isOn: $settings.showTools)
-            Toggle("whoburnedmore leaderboard context", isOn: $settings.showWbm)
-            Toggle("↳ rival line (\"@dax is 2.1M ahead\")", isOn: $settings.showRival)
-                .padding(.leading, 18).disabled(!settings.showWbm)
+            SectionHeader("Usage")
+            Toggle("Today, last 7 days and daily chart", isOn: $settings.showBurn)
+            Toggle("Active day streak", isOn: $settings.showStreak)
+                .padding(.leading, 22).disabled(!settings.showBurn)
+            Toggle("Today’s tools and model breakdown", isOn: $settings.showTools)
+            Divider().padding(.vertical, 4)
+            SectionHeader("Limits")
+            Toggle("Usage windows and reset times", isOn: $settings.showLimits)
+            Group {
+                Toggle("Forecast when a limit is within reach", isOn: $settings.showForecast)
+                Toggle("Anthropic and OpenAI service status", isOn: $settings.showStatusDot)
+                HStack {
+                    Text("Show first")
+                    Picker("Show first", selection: $settings.primaryProvider) {
+                        ForEach(providers, id: \.0) { Text($0.1).tag($0.0) }
+                    }.labelsHidden().frame(width: 210)
+                }
+                Text("Each provider shows its most used window. Click a row for other windows and credits.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.padding(.leading, 22).disabled(!settings.showLimits)
+            Divider().padding(.vertical, 4)
+            SectionHeader("Leaderboard")
+            Toggle("Daily rank and leaderboard", isOn: $settings.showWbm)
+            Toggle("Gap to the next rank", isOn: $settings.showRival)
+                .padding(.leading, 22).disabled(!settings.showWbm)
+            Text("Hiding the leaderboard leaves your sync choice unchanged. Manage sync in General.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -424,8 +429,8 @@ struct ProvidersPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader("Providers — show or hide each")
-            Text("Claude and Codex are on by default. Flip on any others you use.")
+            SectionHeader("Visible providers")
+            Text("Choose which tools appear in the dashboard breakdown and limits.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Claude Code", isOn: $settings.providerClaude)
             Toggle("Codex", isOn: $settings.providerCodex)
@@ -433,9 +438,19 @@ struct ProvidersPane: View {
             Toggle("Copilot", isOn: $settings.providerCopilot)
             Toggle("Gemini", isOn: $settings.providerGemini)
             Toggle("Cline / Roo / Continue", isOn: $settings.providerVscode)
-            Toggle("Long tail (opencode, amp, kimi, …)", isOn: $settings.providerLongtail)
-            Text("Turning a provider off removes its ring and detail rows from the panel. Collection keeps running locally, so re-enabling is instant and history stays complete.")
+            Toggle("Other tools (OpenCode, Amp, Kimi and more)", isOn: $settings.providerLongtail)
+            Text("Hidden tools still count toward totals, the chart and top models. Local collection continues.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct NotificationAccessHint: View {
+    @EnvironmentObject private var model: AppModel
+    var body: some View {
+        if model.notificationsDenied {
+            Text("Allow whoburnedmore in System Settings → Notifications, then try again.")
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -452,6 +467,7 @@ struct NotificationsPane: View {
                 set: { model.setNotificationsEnabled($0) }
             ))
 
+            NotificationAccessHint()
             SectionHeader("Limit alerts")
             Toggle("Alert at thresholds", isOn: $settings.notifyThresholds)
                 .disabled(!settings.notificationsEnabled)
@@ -473,7 +489,7 @@ struct NotificationsPane: View {
             .disabled(!settings.notificationsEnabled || !settings.notifyThresholds)
             Toggle("\"You're back\" when a window resets", isOn: $settings.notifyReset)
                 .disabled(!settings.notificationsEnabled)
-            Toggle("Shoulder tap when projected to hit the cap within 30 min", isOn: $settings.notifyForecast)
+            Toggle("Alert when Claude may reach its limit within 30 minutes", isOn: $settings.notifyForecast)
                 .disabled(!settings.notificationsEnabled)
 
             SectionHeader("whoburnedmore")
@@ -488,7 +504,7 @@ struct NotificationsPane: View {
                 .disabled(!settings.digestEnabled)
             }
             .disabled(!settings.notificationsEnabled)
-            Text("— \"you burned 147M today, #4\"").font(.caption).foregroundStyle(.secondary)
+            Text("Sent in your local time zone.").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -511,7 +527,7 @@ struct AccountPane: View {
                     Button("Open my profile ↗") {
                         if let url = WbmClient.profileURL() { NSWorkspace.shared.open(url) }
                     }
-                    Button("Hide from popover") { settings.showWbm = false }
+                    Button(settings.showWbm ? "Hide on dashboard" : "Show on dashboard") { settings.showWbm.toggle() }
                 }
             case .offline(let handle):
                 Label("Connected as @\(handle) — site unreachable right now", systemImage: "wifi.slash")
@@ -535,17 +551,17 @@ struct AccountPane: View {
                     Text("Your sign-in was cleared after the server rejected it. Reconnect to sync your leaderboard again.")
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Not connected. whoburnedmore works fully without an account — connect to see your rank and join the public leaderboard.")
+                    Text("Connect to share usage totals and see your rank. Local tracking works without an account.")
                         .foregroundStyle(.secondary)
                 }
-                ConnectButton(title: model.signInCleared ? "Reconnect" : "Connect / create account")
+                ConnectButton(title: model.signInCleared ? "Reconnect" : "Connect and enable sync")
             }
         }
     }
 }
 
 struct ConnectButton: View {
-    var title: String = "Connect / create account"
+    var title: String = "Connect and enable sync"
     @EnvironmentObject private var model: AppModel
     @StateObject private var flow = DeviceFlow()
 
@@ -555,6 +571,12 @@ struct ConnectButton: View {
             case .idle:
                 Button(title) { begin() }
                     .buttonStyle(.borderedProminent).tint(.orange)
+            case .starting:
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Opening sign-in…")
+                    Button("Cancel") { flow.cancel() }
+                }
             case .waiting(let code):
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

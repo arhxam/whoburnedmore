@@ -18,12 +18,12 @@ rm -f sidecar/dist/burnbar-sidecar sidecar/dist/burnbar-sidecar.lipo \
 (cd sidecar && \
   bun build --compile --target=bun-darwin-arm64 --outfile dist/burnbar-sidecar-arm64 ./src/main.ts >/dev/null && \
   bun build --compile --target=bun-darwin-x64 --outfile dist/burnbar-sidecar-x64 ./src/main.ts >/dev/null && \
-  lipo -create dist/burnbar-sidecar-arm64 dist/burnbar-sidecar-x64 -output dist/burnbar-sidecar)
+  lipo -create dist/burnbar-sidecar-arm64 dist/burnbar-sidecar-x64 -output dist/burnbar-sidecar.lipo)
 
 echo "==> xcodebuild"
 xcodegen generate >/dev/null
 xcodebuild -project BurnBar.xcodeproj -scheme BurnBar -configuration Release \
-  -derivedDataPath build build 2>&1 | grep -E "BUILD (SUCCEEDED|FAILED)"
+  -derivedDataPath build -destination "generic/platform=macOS" ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build 2>&1 | grep -E "error:|BUILD (SUCCEEDED|FAILED)"
 
 echo "==> assemble"
 rm -rf dist/BurnBar.app
@@ -32,12 +32,16 @@ cp -R build/Build/Products/Release/BurnBar.app dist/
 RES="dist/BurnBar.app/Contents/Resources"
 mkdir -p "$RES"
 cp Resources/AppIcon.icns "$RES/AppIcon.icns"
-cp sidecar/dist/burnbar-sidecar "$RES/burnbar-sidecar"
+cp sidecar/dist/burnbar-sidecar.lipo "$RES/burnbar-sidecar"
 CCU_VERSION=$(node -p "require('./node_modules/ccusage/package.json').version")
-CCU_ARM="../../node_modules/.pnpm/@ccusage+ccusage-darwin-arm64@${CCU_VERSION}/node_modules/@ccusage/ccusage-darwin-arm64/bin/ccusage"
-CCU_X64="../../node_modules/.pnpm/@ccusage+ccusage-darwin-x64@${CCU_VERSION}/node_modules/@ccusage/ccusage-darwin-x64/bin/ccusage"
+CCU_ARM="node_modules/@ccusage/ccusage-darwin-arm64/bin/ccusage"
+CCU_X64="node_modules/@ccusage/ccusage-darwin-x64/bin/ccusage"
 [[ -f "$CCU_ARM" ]] || { echo "ERROR: standalone ccusage ${CCU_VERSION} is missing its arm64 binary" >&2; exit 1; }
 [[ -f "$CCU_X64" ]] || { echo "ERROR: standalone ccusage ${CCU_VERSION} is missing its x64 binary" >&2; exit 1; }
+for arch in arm64 x64; do
+  version=$(node -p "require('./node_modules/@ccusage/ccusage-darwin-$arch/package.json').version")
+  [[ "$version" == "$CCU_VERSION" ]] || { echo "ccusage $arch version mismatch"; exit 1; }
+done
 lipo -create "$CCU_ARM" "$CCU_X64" -output "$RES/ccusage"
 chmod +x "$RES/ccusage"
 

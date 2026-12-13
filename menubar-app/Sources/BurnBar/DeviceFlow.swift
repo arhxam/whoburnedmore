@@ -10,6 +10,7 @@ import os
 final class DeviceFlow: ObservableObject {
     enum State: Equatable {
         case idle
+        case starting
         case waiting(userCode: String)
         case connected(handle: String)
         case failed(String)
@@ -29,6 +30,7 @@ final class DeviceFlow: ObservableObject {
 
     func start() {
         pollTask?.cancel()
+        state = .starting
         pollTask = Task { await run() }
     }
 
@@ -43,6 +45,7 @@ final class DeviceFlow: ObservableObject {
                 throw NSError(domain: "burnbar", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid API origin"])
             }
             let start: StartResp = try await post(url: "\(api)/v1/auth/device", body: [:])
+            try Task.checkCancellation()
             state = .waiting(userCode: start.userCode)
             let webBase = ProcessInfo.processInfo.environment["WHOBURNEDMORE_WEB"]
                 ?? "https://whoburnedmore.com"
@@ -66,6 +69,7 @@ final class DeviceFlow: ObservableObject {
                     url: "\(api)/v1/auth/device/token",
                     body: ["deviceCode": start.deviceCode]
                 )
+                try Task.checkCancellation()
                 switch poll.status {
                 case "ok":
                     guard let token = poll.token,
@@ -143,7 +147,7 @@ final class DeviceFlow: ObservableObject {
         req.httpMethod = "POST"
         req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("burnbar/0.8.3", forHTTPHeaderField: "User-Agent")
+        req.setValue("burnbar/0.8.4", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, http) = try await BoundedHTTP.data(for: req, maxBytes: 512 * 1024)
         guard (200..<300).contains(http.statusCode) else {

@@ -43,7 +43,8 @@ PROJECT_BUILD="$(/usr/bin/awk '$1 == "CURRENT_PROJECT_VERSION:" { gsub(/"/, "", 
 [[ "$BUILD" == "$PROJECT_BUILD" ]] || { echo "requested build $BUILD != project $PROJECT_BUILD" >&2; exit 2; }
 
 REPOSITORY="arhxam/whoburnedmore"
-TAG="v${VERSION}"
+# Bare v* tags invoke the CLI's npm publisher. Keep Mac release tags distinct.
+TAG="macos-v${VERSION}"
 BURNBAR_REQUIRE_NOTARIZATION="${BURNBAR_REQUIRE_NOTARIZATION:-1}" \
   bash scripts/verify-update-artifacts.sh
 
@@ -75,7 +76,7 @@ if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
   exit 1
 fi
 gh release create "$TAG" dist/whoburnedmore.dmg dist/BurnBar.dmg dist/appcast.xml dist/whoburnedmore.md dist/BurnBar.md \
-  --repo "$REPOSITORY" --title "whoburnedmore ${TAG}" --notes-file "$NOTES" --latest
+  --repo "$REPOSITORY" --title "whoburnedmore for macOS v${VERSION}" --notes-file "$NOTES" --latest
 # GitHub can retain the previous `/releases/latest/download/*` redirect even
 # when `release create --latest` was requested. Re-assert the promotion before
 # polling the public feed so the updater cannot remain pinned to the old tag.
