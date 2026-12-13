@@ -423,6 +423,19 @@ function* splitLines(content: string): Generator<string> {
 }
 
 /**
+ * Is an oversized transcript line safe to skip? Only when its first bytes show
+ * a user-role record (a prompt or a tool result, e.g. a large file read stored
+ * as base64) and no assistant role. Those carry no usage. Usage records are
+ * assistant messages bounded by the model's output limit; anything we can't
+ * positively identify still fails the file, so a partial corpus is never
+ * submitted. Quotes inside JSON strings are escaped, so transcript text that
+ * merely mentions `"role":"user"` can't match.
+ */
+export function isUsageFreeClaudeLine(head: string): boolean {
+  return /"role"\s*:\s*"user"/.test(head) && !/"role"\s*:\s*"assistant"/.test(head);
+}
+
+/**
  * Read every Claude Code transcript on disk and aggregate it. JSONL is streamed
  * with a per-record memory bound, so long sessions have no total-file ceiling.
  * An incomplete file or missing config dir yields `found:false` so the caller
@@ -458,7 +471,7 @@ export async function collectClaudeNative(
     streamFile: async (path) => {
       const acc: ClaudeAccumulator = new Map();
       const read = await readJsonlStream(path, boundedLineAccumulator(acc, opts.maxRequestBytes), {
-        deadline, now, maxLineBytes: opts.maxLineBytes,
+        deadline, now, maxLineBytes: opts.maxLineBytes, skipOversizedLine: isUsageFreeClaudeLine,
       });
       return read.ok ? { ok: true, items: accumulatorToCache(acc, path) } : read;
     },
@@ -527,6 +540,7 @@ export async function collectClaudeRequests(
       maxLineBytes: opts.maxFileBytes,
       deadline,
       now,
+      skipOversizedLine: isUsageFreeClaudeLine,
     });
     if (!read.ok && read.reason === "permission-denied") {
       // Denied at open, so no partial lines were consumed. Keep verifying the
