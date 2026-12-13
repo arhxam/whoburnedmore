@@ -632,12 +632,24 @@ export function parseCodexAttrFile(content: string): AttrFileAgg[] {
   return [serializeAcc(acc)];
 }
 
-/** Claude Code transcript roots, including config-dir overrides (best-effort). */
-/** Recursively list *.jsonl files under a dir, newest first, bounded. */
-function listTranscripts(dir: string): string[] {
+/** Hard bound on how many transcripts one walk will stat before giving up. */
+const MAX_WALK_FILES = 200_000;
+
+/**
+ * Recursively list *.jsonl files under a dir, keeping the newest `maxFiles`.
+ * Every candidate is collected and sorted BEFORE the cap is applied: capping
+ * during the walk kept whatever readdir returned first, which for Codex's
+ * date-ordered `sessions/YYYY/MM/DD` tree is the OLDEST rollouts. `truncated`
+ * says files were left out, so the caller can report a partial snapshot.
+ */
+export function listTranscripts(
+  dir: string,
+  maxFiles: number = MAX_FILES,
+): { files: string[]; truncated: boolean } {
   const out: Array<{ path: string; mtime: number }> = [];
+  let truncated = false;
   const walk = (d: string) => {
-    if (out.length >= MAX_FILES) return;
+    if (truncated) return;
     let entries: import("node:fs").Dirent[];
     try {
       entries = readdirSync(d, { withFileTypes: true });
@@ -645,23 +657,31 @@ function listTranscripts(dir: string): string[] {
       return;
     }
     for (const e of entries) {
-      if (out.length >= MAX_FILES) return;
+      if (out.length >= MAX_WALK_FILES) {
+        truncated = true;
+        return;
+      }
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
       else if (e.isFile() && e.name.endsWith(".jsonl")) {
         try {
           out.push({ path: p, mtime: statSync(p).mtimeMs });
         } catch {
-          /* unreadable — skip */
+          // Unreadable: its rollup is missing from this scan.
+          truncated = true;
         }
       }
     }
   };
   walk(dir);
-  return out
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, MAX_FILES)
-    .map((f) => f.path);
+  if (out.length > maxFiles) truncated = true;
+  return {
+    files: out
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, maxFiles)
+      .map((f) => f.path),
+    truncated,
+  };
 }
 
 /**
@@ -688,21 +708,31 @@ export async function collectAttribution(
   const deadline = Date.now() + TIME_BUDGET_MS;
   let complete = true;
 
-  const mergeInto = (items: AttrFileAgg[][] | null): void => {
-    if (!items) {
+  const mergeInto = (res: { itemsByFile: AttrFileAgg[][] | null; skipped?: string[] }): void => {
+    if (!res.itemsByFile) {
       complete = false; // timed out — progress persisted, resume next tick
       return;
     }
-    for (const perFile of items) for (const agg of perFile) mergeAgg(acc, agg);
+    // A file skipped for size or permissions is missing from the rollup.
+    if (res.skipped) complete = false;
+    for (const perFile of res.itemsByFile) for (const agg of perFile) mergeAgg(acc, agg);
+  };
+  const list = (dirs: string[]): string[] => {
+    const files: string[] = [];
+    for (const dir of dirs) {
+      const listed = listTranscripts(dir);
+      if (listed.truncated) complete = false;
+      files.push(...listed.files);
+    }
+    return files;
   };
 
   try {
     // Claude Code — rich format (tool_use, attributionSkill, isSidechain).
-    const claudeFiles: string[] = [];
     // Same roots as the usage readers (comma-separated CLAUDE_CONFIG_DIR,
     // CODEX_HOME, archived Codex sessions), resolved per call from `env`, so
     // the rollups describe exactly the transcripts whose usage was counted.
-    for (const dir of resolveClaudeProjectDirs(env)) claudeFiles.push(...listTranscripts(dir));
+    const claudeFiles = list(resolveClaudeProjectDirs(env));
     if (claudeFiles.length > 0) {
       const res = await readFilesWithCache<AttrFileAgg>({
         files: claudeFiles,
@@ -711,10 +741,10 @@ export async function collectAttribution(
         parseFile: parseClaudeAttrFile,
         deadline,
       });
-      mergeInto(res.itemsByFile);
+      mergeInto(res);
     }
     // Codex — rollout format (function_call, token_count).
-    const codexFiles = resolveCodexSessionsDirs(env).flatMap((dir) => listTranscripts(dir));
+    const codexFiles = list(resolveCodexSessionsDirs(env));
     if (codexFiles.length > 0) {
       const res = await readFilesWithCache<AttrFileAgg>({
         files: codexFiles,
@@ -723,7 +753,7 @@ export async function collectAttribution(
         parseFile: parseCodexAttrFile,
         deadline,
       });
-      mergeInto(res.itemsByFile);
+      mergeInto(res);
     }
   } catch {
     /* anything unexpected — return whatever we have (mark partial) */

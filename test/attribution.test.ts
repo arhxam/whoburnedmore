@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
@@ -9,6 +9,7 @@ import {
   createAccumulator,
   createCodexContext,
   createFileContext,
+  listTranscripts,
   processCodexRecord,
   processRecord,
 } from "../src/attribution.js";
@@ -373,5 +374,56 @@ describe("processRecord — one API response written as several lines", () => {
       ctx,
     );
     expect(accumulatorToResult(acc).tools.find((t) => t.name === "Bash")).toMatchObject({ errors: 1 });
+  });
+});
+
+describe("listTranscripts", () => {
+  it("keeps the NEWEST files when over the cap, even when readdir lists the oldest first", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wbm-attr-list-"));
+    try {
+      // Codex layout: sessions/YYYY/MM/DD sorts oldest first.
+      const days = ["2026/01/01", "2026/06/01", "2026/12/01"];
+      for (const [i, day] of days.entries()) {
+        const dir = join(root, ...day.split("/"));
+        await mkdir(dir, { recursive: true });
+        const file = join(dir, "rollout.jsonl");
+        await writeFile(file, "{}\n");
+        const t = new Date(2026, i * 5, 1);
+        await utimes(file, t, t);
+      }
+      const capped = listTranscripts(root, 2);
+      expect(capped.truncated).toBe(true);
+      expect(capped.files.map((f) => f.slice(root.length + 1, root.length + 11))).toEqual(["2026/12/01", "2026/06/01"]);
+      expect(listTranscripts(root, 5).truncated).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("collectAttribution partial scans", () => {
+  const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
+  it.skipIf(!canDenyRead)("reports an incomplete snapshot when a transcript can't be read", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wbm-attr-skip-"));
+    const project = join(root, "claude", "projects", "p");
+    await mkdir(project, { recursive: true });
+    const line = JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", name: "Bash" }] } }) + "\n";
+    await writeFile(join(project, "ok.jsonl"), line);
+    const locked = join(project, "locked.jsonl");
+    await writeFile(locked, line);
+    await chmod(locked, 0o000);
+    try {
+      const result = await collectAttribution({
+        HOME: join(root, "home"),
+        CLAUDE_CONFIG_DIR: join(root, "claude"),
+        CODEX_HOME: join(root, "codex"),
+        WHOBURNEDMORE_CONFIG_DIR: join(root, "cfg"),
+      } as NodeJS.ProcessEnv);
+      expect(result.tools.map((t) => t.name)).toEqual(["Bash"]);
+      expect(result.complete).toBe(false);
+    } finally {
+      await chmod(locked, 0o600).catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
