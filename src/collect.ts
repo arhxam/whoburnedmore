@@ -261,6 +261,10 @@ export function splitDayCostByPrice<
   });
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 /**
  * Map one ccusage daily report (per-source `date` or aggregate `period`
  * variant) to leaderboard entries: one entry per day per model.
@@ -275,12 +279,14 @@ export function mapCcusageDaily(
 
   const entries: DailyUsageEntry[] = [];
   for (const rawDay of daily) {
-    const day = rawDay as Record<string, unknown>;
+    // One malformed entry must not take down the whole sync.
+    if (!isRecord(rawDay)) continue;
+    const day = rawDay;
     const date = (day.date ?? day.period) as string | undefined;
     if (typeof date !== "string" || !plausibleUsageDate(date, now)) continue;
 
     const breakdowns = Array.isArray(day.modelBreakdowns)
-      ? (day.modelBreakdowns as Record<string, unknown>[])
+      ? (day.modelBreakdowns as unknown[]).filter(isRecord)
       : [];
     const modelsMap =
       day.models && typeof day.models === "object" && !Array.isArray(day.models)
@@ -294,21 +300,29 @@ export function mapCcusageDaily(
       outputTokens: number;
       cacheCreationTokens: number;
       cacheReadTokens: number;
+      cacheCreation1hTokens?: number;
       costUSD: number;
     }>;
     if (breakdowns.length > 0) {
-      candidates = breakdowns.map((b) => ({
-        model: normalizeCcusageModelName(b.modelName),
-        inputTokens: norm(b.inputTokens),
-        outputTokens: norm(b.outputTokens),
-        cacheCreationTokens: norm(b.cacheCreationTokens),
-        cacheReadTokens: norm(b.cacheReadTokens),
-        costUSD: normCost(b.cost),
-      }));
+      candidates = breakdowns.map((b) => {
+        const cacheCreationTokens = norm(b.cacheCreationTokens);
+        // ccusage >= 20.1 reports 1-hour cache writes per model; they bill at
+        // a higher rate, so keep them for the price-table floor and the server.
+        const oneHour = Math.min(norm(b.cacheCreation1hTokens), cacheCreationTokens);
+        return {
+          model: normalizeCcusageModelName(b.modelName),
+          inputTokens: norm(b.inputTokens),
+          outputTokens: norm(b.outputTokens),
+          cacheCreationTokens,
+          cacheReadTokens: norm(b.cacheReadTokens),
+          ...(oneHour > 0 ? { cacheCreation1hTokens: oneHour } : {}),
+          costUSD: normCost(b.cost),
+        };
+      });
     } else if (modelsMap && Object.keys(modelsMap).length > 0) {
       // Codex-style: per-model tokens with only a day-level cost.
       // Attribute the cost proportionally to each model's tokens.
-      const partial = Object.entries(modelsMap).map(([model, m]) => ({
+      const partial = Object.entries(modelsMap).filter(([, m]) => isRecord(m)).map(([model, m]) => ({
         model: normalizeCcusageModelName(model),
         inputTokens: norm(m.inputTokens),
         outputTokens: norm(m.outputTokens),
@@ -365,7 +379,8 @@ export function mapCcusageSessions(json: unknown): SessionEntry[] {
   if (!Array.isArray(sessions)) return [];
   const out: SessionEntry[] = [];
   for (const raw of sessions) {
-    const s = raw as Record<string, unknown>;
+    if (!isRecord(raw)) continue;
+    const s = raw;
     const sessionId =
       typeof s.period === "string"
         ? s.period
@@ -417,7 +432,8 @@ export function mapCcusageBlocks(json: unknown): BlockEntry[] {
   if (!Array.isArray(blocks)) return [];
   const out: BlockEntry[] = [];
   for (const raw of blocks) {
-    const b = raw as Record<string, unknown>;
+    if (!isRecord(raw)) continue;
+    const b = raw;
     if (b.isGap === true) continue;
     if (typeof b.startTime !== "string") continue;
     const totalTokens = norm(b.totalTokens);
@@ -735,6 +751,9 @@ export function isRetryableCcusageFailure(err: unknown): boolean {
     signal?: string | null;
   };
   if (e.killed === true) return false; // our own timeout — deterministic
+  // Output over maxBuffer is just as deterministic: the same corpus overflows
+  // the same buffer again.
+  if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return false;
   return e.signal != null || typeof e.code === "string";
 }
 
