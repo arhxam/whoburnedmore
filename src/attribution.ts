@@ -29,7 +29,7 @@ const MAX_FILES = 5000;
 export const TIME_BUDGET_MS = NATIVE_READ_BUDGET_MS;
 /** Bump when the per-file attribution parse/rollup shape changes — invalidates
  *  the persistent per-file cache (loadCache drops a mismatched version). */
-export const ATTRIBUTION_CACHE_VERSION = 1;
+export const ATTRIBUTION_CACHE_VERSION = 2;
 const MAX_STATS = 300;
 
 /**
@@ -83,9 +83,27 @@ export interface Accumulator {
   sessionMessages: Map<string, number>;
 }
 
-/** Per-file scratch state (tool_use id -> tool name, for error matching). */
+/**
+ * One API response seen so far in this file. Claude Code writes a response as
+ * several lines (thinking, text, each tool_use), and every line repeats the
+ * response's `usage`. Counting per line multiplied tokens and messages, so lines
+ * sharing a (message.id, requestId) key are folded into one response here.
+ */
+interface ResponseState {
+  /** Tokens credited so far (max usage seen across the response's lines). */
+  tokens: number;
+  sidechain: boolean;
+  /** One entry per distinct tool_use block, with the tokens credited to it. */
+  tools: Array<{ name: string; credited: number }>;
+  toolIds: Set<string>;
+  skill?: string;
+}
+
+/** Per-file scratch state: tool_use id -> tool name (for error matching), and
+ *  the responses seen so far, keyed by (message.id, requestId). */
 export interface FileContext {
   toolNames: Map<string, string>;
+  responses: Map<string, ResponseState>;
 }
 
 export function createAccumulator(): Accumulator {
@@ -104,7 +122,7 @@ export function createAccumulator(): Accumulator {
 }
 
 export function createFileContext(): FileContext {
-  return { toolNames: new Map() };
+  return { toolNames: new Map(), responses: new Map() };
 }
 
 function recordTokens(usage: unknown): number {
@@ -174,6 +192,12 @@ export function processRecord(
   };
 
   const recTokens = recordTokens(r.message?.usage);
+  const isAssistantRecord = r.type === "assistant" || r.message?.role === "assistant";
+  const responseKey = isAssistantRecord ? responseKeyOf(rec) : null;
+  if (responseKey !== null && Array.isArray(r.message?.content)) {
+    foldResponseLine(responseKey, r, recTokens, acc, ctx);
+    return;
+  }
 
   // Count messages the human actually sent: a non-sidechain, non-meta user turn
   // that carries real typed text (string content or a text block) — NOT a
@@ -261,6 +285,103 @@ export function processRecord(
           acc.tools.set(name, t);
         }
       }
+    }
+  }
+}
+
+/** The (message.id, requestId) key of an assistant line, or null when it has no id. */
+function responseKeyOf(rec: object): string | null {
+  const r = rec as { requestId?: unknown; message?: { id?: unknown } };
+  const id = r.message?.id;
+  if (typeof id !== "string" || !id) return null;
+  return `${id}|${typeof r.requestId === "string" ? r.requestId : ""}`;
+}
+
+/**
+ * Fold one line of a keyed assistant response into the accumulator, counting
+ * the response once: the message on its first line, tokens as the max usage
+ * seen (crediting only the increase), and each tool's share as the response's
+ * tokens split across ALL its tool_use blocks so far. Incremental, so callers
+ * need no end-of-file flush and per-file rollups stay additive.
+ */
+function foldResponseLine(
+  key: string,
+  r: {
+    isSidechain?: unknown;
+    sessionId?: unknown;
+    attributionSkill?: unknown;
+    message?: { content?: unknown };
+  },
+  recTokens: number,
+  acc: Accumulator,
+  ctx: FileContext,
+): void {
+  let state = ctx.responses.get(key);
+  if (!state) {
+    state = { tokens: 0, sidechain: r.isSidechain === true, tools: [], toolIds: new Set() };
+    ctx.responses.set(key, state);
+    acc.agent.messageCount += 1;
+    if (state.sidechain) acc.agent.subagentMessages += 1;
+    if (typeof r.sessionId === "string" && r.sessionId) {
+      acc.sessionMessages.set(r.sessionId, (acc.sessionMessages.get(r.sessionId) ?? 0) + 1);
+    }
+  }
+
+  // New tool_use blocks (a repeated block id is the same call, not a new one).
+  const content = r.message?.content as unknown[];
+  for (const block of content) {
+    if (
+      !block ||
+      typeof block !== "object" ||
+      (block as { type?: unknown }).type !== "tool_use" ||
+      typeof (block as { name?: unknown }).name !== "string"
+    ) {
+      continue;
+    }
+    const name = (block as { name: string }).name.slice(0, 128);
+    if (!name) continue;
+    const id = (block as { id?: unknown }).id;
+    if (typeof id === "string") {
+      if (state.toolIds.has(id)) continue;
+      state.toolIds.add(id);
+      ctx.toolNames.set(id, name);
+    }
+    state.tools.push({ name, credited: 0 });
+    const t = acc.tools.get(name) ?? { count: 0, errors: 0, tokens: 0 };
+    t.count += 1;
+    acc.tools.set(name, t);
+  }
+
+  // Skill: counted once per response, carrying the response's tokens.
+  if (state.skill === undefined && typeof r.attributionSkill === "string" && r.attributionSkill) {
+    state.skill = r.attributionSkill.slice(0, 128);
+    const sk = acc.skills.get(state.skill) ?? { count: 0, tokens: 0 };
+    sk.count += 1;
+    sk.tokens += state.tokens;
+    acc.skills.set(state.skill, sk);
+  }
+
+  // Tokens: the response's usage is the max seen; credit only the increase.
+  const tokens = Math.max(state.tokens, recTokens);
+  const delta = tokens - state.tokens;
+  state.tokens = tokens;
+  if (delta > 0) {
+    acc.agent.totalTokens += delta;
+    if (state.sidechain) acc.agent.subagentTokens += delta;
+    if (state.skill !== undefined) {
+      const sk = acc.skills.get(state.skill);
+      if (sk) sk.tokens += delta;
+    }
+  }
+
+  // Re-split the response's tokens across every tool call seen so far.
+  if (state.tools.length > 0) {
+    const share = Math.floor(state.tokens / state.tools.length);
+    for (const tool of state.tools) {
+      if (tool.credited === share) continue;
+      const t = acc.tools.get(tool.name);
+      if (t) t.tokens += share - tool.credited;
+      tool.credited = share;
     }
   }
 }

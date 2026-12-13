@@ -319,3 +319,59 @@ describe("collectAttribution transcript roots", () => {
     }
   });
 });
+
+describe("processRecord — one API response written as several lines", () => {
+  // Claude Code writes thinking, text and each tool_use of ONE response as
+  // separate lines that all repeat the response's usage block.
+  const line = (blocks: unknown[], over: Record<string, unknown> = {}, output = 50) =>
+    assistant({
+      requestId: "req_1",
+      message: {
+        id: "msg_1",
+        role: "assistant",
+        model: "claude-opus-4-8",
+        usage: { input_tokens: 100, output_tokens: output, cache_creation_input_tokens: 10, cache_read_input_tokens: 40 },
+        content: blocks,
+      },
+      ...over,
+    });
+
+  it("counts the response once and splits its tokens across all its tool calls", () => {
+    const acc = createAccumulator();
+    const ctx = createFileContext();
+    processRecord(line([{ type: "thinking", thinking: "…" }], { attributionSkill: "ultragoal:goal" }), acc, ctx);
+    processRecord(line([{ type: "tool_use", name: "Bash", id: "t1" }], { attributionSkill: "ultragoal:goal" }), acc, ctx);
+    processRecord(line([{ type: "tool_use", name: "Read", id: "t2" }], { attributionSkill: "ultragoal:goal" }), acc, ctx);
+    // A resumed copy of the same line in the same file adds nothing.
+    processRecord(line([{ type: "tool_use", name: "Read", id: "t2" }]), acc, ctx);
+    const { tools, skills, agent, sessionMessages } = accumulatorToResult(acc);
+    expect(agent.messageCount).toBe(1);
+    expect(agent.totalTokens).toBe(200);
+    expect(sessionMessages.get("sess-1")).toBe(1);
+    expect(tools.find((t) => t.name === "Bash")).toMatchObject({ count: 1, tokens: 100 });
+    expect(tools.find((t) => t.name === "Read")).toMatchObject({ count: 1, tokens: 100 });
+    expect(skills.find((s) => s.name === "ultragoal:goal")).toMatchObject({ count: 1, tokens: 200 });
+  });
+
+  it("takes the largest usage seen when a later line of the response reports more output", () => {
+    const acc = createAccumulator();
+    const ctx = createFileContext();
+    processRecord(line([{ type: "tool_use", name: "Bash", id: "t1" }], { isSidechain: true }, 1), acc, ctx);
+    processRecord(line([{ type: "text", text: "done" }], { isSidechain: true }, 250), acc, ctx);
+    const { tools, agent } = accumulatorToResult(acc);
+    expect(agent).toMatchObject({ messageCount: 1, totalTokens: 400, subagentMessages: 1, subagentTokens: 400 });
+    expect(tools.find((t) => t.name === "Bash")).toMatchObject({ count: 1, tokens: 400 });
+  });
+
+  it("still matches tool errors to a tool_use recorded on a keyed line", () => {
+    const acc = createAccumulator();
+    const ctx = createFileContext();
+    processRecord(line([{ type: "tool_use", name: "Bash", id: "t9" }]), acc, ctx);
+    processRecord(
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", is_error: true }] } },
+      acc,
+      ctx,
+    );
+    expect(accumulatorToResult(acc).tools.find((t) => t.name === "Bash")).toMatchObject({ errors: 1 });
+  });
+});
