@@ -23,6 +23,7 @@
  * This module is split into a PURE core (`aggregateClaudeLines`) that the unit
  * tests drive with fixtures, and a thin filesystem wrapper (`collectClaudeNative`).
  */
+import { realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -282,7 +283,24 @@ export function resolveClaudeConfigRoots(env = process.env): string[] {
 }
 
 export function resolveClaudeProjectDirs(env = process.env): string[] {
-  return resolveClaudeConfigRoots(env).map((r) => join(r, "projects"));
+  // Drop roots that are the same directory under another name (a symlinked
+  // ~/.config/claude, or a CLAUDE_CONFIG_DIR entry listed twice): scanning one
+  // twice doubles the cold read and the cache, and counts id-less lines twice.
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const root of resolveClaudeConfigRoots(env)) {
+    const dir = join(root, "projects");
+    let key = dir;
+    try {
+      key = realpathSync(dir);
+    } catch {
+      // Missing dir: keep it by name; the listing simply finds nothing.
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  return out;
 }
 
 /** Recursively list every `*.jsonl` file under a directory (best effort). */
