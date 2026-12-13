@@ -3,6 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// This fixture has no Cursor or Tokscale-only history. Keep installed CLIs out of it.
+vi.mock("../src/tokscale.js", () => ({
+  collectCursorViaTokscale: vi.fn(() => []),
+  collectTokscaleExtras: vi.fn(async () => ({ entries: [], ran: false, timedOut: false })),
+}));
+
 // Make the optional Cline/Roo and Continue readers throw. Before 0.9.25 the
 // rejection escaped collectAll's Promise.all and failed the whole sync, so no
 // tool's usage (here: Claude Code) was submitted at all.
