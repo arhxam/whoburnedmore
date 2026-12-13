@@ -185,7 +185,8 @@ describe("vscodeGlobalStorageRoots", () => {
 
 describe("collectVscodeAgent — reads task dirs on disk", () => {
   it("invalidates caches created before the hardened date semantics", () => {
-    expect(VSCODE_CACHE_VERSION).toBe(2);
+    // 3: also counts Cline's deleted_api_reqs and subagent_usage rows.
+    expect(VSCODE_CACHE_VERSION).toBe(3);
   });
 
   it("reads <root>/<extId>/tasks/*/ui_messages.json and aggregates, or found:false when absent", async () => {
@@ -227,6 +228,33 @@ describe("collectVscodeAgent — reads task dirs on disk", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("aggregateVscodeAgentEntries — Cline aggregate rows", () => {
+  it("adds deleted_api_reqs and subagent_usage tokens and cost, like Cline's getApiMetrics, without counting them as requests", () => {
+    const aggregate = (say: string, payload: Record<string, unknown>) => ({
+      ts: TS,
+      type: "say",
+      say,
+      text: JSON.stringify(payload),
+      modelInfo: { modelId: "claude-sonnet-4-5", providerId: "anthropic", mode: "act" },
+    });
+    const entries = aggregateVscodeAgentEntries("cline", [
+      apiReq({ ts: TS, tokensIn: 100, tokensOut: 10, cost: 0.1, modelId: "claude-sonnet-4-5" }),
+      aggregate("deleted_api_reqs", { tokensIn: 5000, tokensOut: 500, cacheWrites: 1, cacheReads: 0, cost: 0.5 }),
+      aggregate("subagent_usage", { source: "subagents", tokensIn: 7000, tokensOut: 700, cacheWrites: 0, cacheReads: 0, cost: 0.7 }),
+      aggregate("subagent_usage", { source: "subagents" }), // no usage yet
+      { ts: TS, type: "say", say: "subagent_usage", text: "{not-json" },
+    ]);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      inputTokens: 12_100,
+      outputTokens: 1_210,
+      cacheCreationTokens: 1,
+      requestCount: 1,
+    });
+    expect(entries[0].costUSD).toBeCloseTo(1.3, 6);
   });
 });
 

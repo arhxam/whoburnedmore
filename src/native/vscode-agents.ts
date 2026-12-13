@@ -64,18 +64,32 @@ interface ParsedRequest {
   cacheReadTokens: number;
   /** Cost Cline recorded for the request, or null to fall back to estimation. */
   storedCost: number | null;
+  /** True for Cline's aggregate rows, which sum several requests (see below). */
+  aggregate: boolean;
 }
 
 /**
- * Parse one `api_req_started` UI message into a request, or null if it isn't a
- * finished request (no token fields yet) or is malformed. `text` may be a JSON
+ * The `say` rows whose `text` carries usage, matching what Cline itself sums in
+ * `getApiMetrics` (apps/vscode/src/shared/getApiMetrics.ts):
+ *  - `api_req_started`: one provider request, updated in place when it finishes;
+ *  - `deleted_api_reqs`: written by a checkpoint restore, the summed usage of
+ *    the request rows the restore removed;
+ *  - `subagent_usage`: the summed usage of a batch of `spawn_agent` subagents,
+ *    whose requests appear nowhere else in the task.
+ * The last two are aggregates, so they add tokens and cost but no requests.
+ */
+const USAGE_ROWS = new Set(["api_req_started", "deleted_api_reqs", "subagent_usage"]);
+
+/**
+ * Parse one usage-carrying UI message (see USAGE_ROWS) into a request, or null
+ * if it isn't a finished request (no token fields yet) or is malformed. `text` may be a JSON
  * string (the common case) or an already-parsed object (some forks/versions).
  */
 function parseApiReqMessage(
   tool: string,
   msg: Record<string, unknown>,
 ): ParsedRequest | null {
-  if (msg.say !== "api_req_started") return null;
+  if (typeof msg.say !== "string" || !USAGE_ROWS.has(msg.say)) return null;
   const date = localUsageDate(Number(msg.ts));
   if (!date) return null;
 
@@ -121,6 +135,7 @@ function parseApiReqMessage(
     cacheCreationTokens,
     cacheReadTokens,
     storedCost: Number.isFinite(storedCostRaw) && storedCostRaw > 0 ? storedCostRaw : null,
+    aggregate: msg.say !== "api_req_started",
   };
 }
 
@@ -199,7 +214,7 @@ export function aggregateVscodeAgentEntries(
         cacheCreationTokens: req.cacheCreationTokens,
         cacheReadTokens: req.cacheReadTokens,
       });
-    b.requestCount += 1;
+    if (!req.aggregate) b.requestCount += 1;
   }
   return bucketsToEntries(tool, byKey.values());
 }
@@ -257,7 +272,7 @@ async function listTaskFiles(
 }
 
 /** Bump when the parse/aggregate semantics change — invalidates the per-file cache. */
-export const VSCODE_CACHE_VERSION = 2;
+export const VSCODE_CACHE_VERSION = 3;
 
 // Compact per-file cache row: [date, model, in, out, cacheCreate, cacheRead, cost, requestCount].
 type CachedRow = [string, string, number, number, number, number, number, number];
