@@ -6,7 +6,10 @@ import { writePrivateFileAtomic } from "./safe-local-file.js";
 
 export const WINDOWS_TASK_NAME = "whoburnedmore-sync";
 
-const psQuote = (value: string): string => `'${value.replaceAll("'", "''")}'`;
+// PowerShell treats the typographic single quotes (U+2018..U+201B) as quote
+// delimiters too, so a path like `C:\Users\O’Brien` must double them as well.
+export const psQuote = (value: string): string =>
+  `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 const encodePowerShell = (script: string): string => Buffer.from(script, "utf16le").toString("base64");
 
 export interface WindowsSyncOptions {
