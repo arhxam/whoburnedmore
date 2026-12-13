@@ -60,10 +60,16 @@ export function readCursorToken(db: string): string | null {
   try {
     const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
     const d = new DatabaseSync(db, { readOnly: true });
-    const row = d
-      .prepare("SELECT value FROM ItemTable WHERE key = ?")
-      .get("cursorAuth/accessToken") as { value?: string } | undefined;
-    d.close();
+    let row: { value?: string } | undefined;
+    try {
+      row = d
+        .prepare("SELECT value FROM ItemTable WHERE key = ?")
+        .get("cursorAuth/accessToken") as { value?: string } | undefined;
+    } finally {
+      // Close even when the query throws (locked DB, missing table): the
+      // long-running `daemon` would otherwise leak one handle per cycle.
+      d.close();
+    }
     if (row?.value) return String(row.value);
   } catch {
     // node:sqlite unavailable or locked — fall back to the sqlite3 binary.
