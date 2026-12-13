@@ -89,13 +89,21 @@ bash scripts/make-dmg.sh       # dist/whoburnedmore.dmg + compatibility alias
 open dist/BurnBar.app
 ```
 
-whoburnedmore uses Sparkle 2 for updates. It checks once per day by default, asks
-before installing, and exposes automatic-install plus **Check for Updates…**
-controls in General Settings. Run `bash scripts/release.sh "$PWD/release-notes/0.8.4.md"` with a configured
+The first-run window and **Settings → General** offer **Launch at login** using
+macOS Login Items. If approval is pending, open Login Items from that screen
+and allow whoburnedmore. Existing users can review setup from the dashboard
+or dismiss the invitation. No login item is added without a user action.
+
+Sparkle 2 checks daily and asks before installing by default (**Ask first**).
+**Automatic** downloads updates in the background for installation on quit.
+**Manual** disables scheduling. **Check for Updates…** works in all three modes.
+Sparkle stores these preferences across upgrades.
+
+Run `bash scripts/release.sh "$PWD/release-notes/0.8.5.md"` with a configured
 Apple notary profile (`BURNBAR_NOTARY_PROFILE`) or App Store Connect CLI
 profile (`BURNBAR_ASC_PROFILE`) and the existing Sparkle signing account. Validate the
-signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.4
---build 8004 --notes release-notes/0.8.4.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
+signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.5
+--build 8005 --notes release-notes/0.8.5.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
 start the CLI’s npm publishing workflow. Stable latest-download links stay the same.
 
 The internal Xcode target, module, executable, bundle identifier, environment

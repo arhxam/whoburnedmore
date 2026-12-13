@@ -33,6 +33,21 @@ final class UpdatePreferencesTests: XCTestCase {
         XCTAssertFalse(preferences.automaticallyDownloadsUpdates)
     }
 
+    func testEveryExplicitUpdateModeTransition() {
+        for start in UpdatePreferences.Mode.allCases {
+            for end in UpdatePreferences.Mode.allCases {
+                var preferences = UpdatePreferences.recommendedDefaults
+                preferences.select(start)
+                XCTAssertEqual(preferences.mode, start)
+                preferences.select(end)
+                XCTAssertEqual(preferences.mode, end)
+                XCTAssertEqual(preferences.automaticallyChecksForUpdates, end != .manual)
+                XCTAssertEqual(preferences.automaticallyDownloadsUpdates, end == .automatic)
+                XCTAssertEqual(preferences.checkInterval, 86_400)
+            }
+        }
+    }
+
     func testBundleVersionPresentationIncludesMarketingAndBuild() {
         XCTAssertEqual(
             BundleVersionPresentation(marketingVersion: "0.8.0", buildVersion: "8000").displayName,

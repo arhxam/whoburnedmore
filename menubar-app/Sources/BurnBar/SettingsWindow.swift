@@ -222,35 +222,21 @@ struct GeneralPane: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var updates: UpdateController
-    @State private var launchAtLogin = LaunchAtLogin.isEnabled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeader("Startup")
-            Toggle("Launch at login", isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, on in
-                    LaunchAtLogin.set(on)
-                    launchAtLogin = LaunchAtLogin.isEnabled
+            SectionHeader("Startup and updates")
+            StartupOptions()
+            HStack {
+                Button("Check for Updates…") { updates.checkForUpdates() }
+                    .disabled(!updates.canCheckForUpdates)
+                if let date = updates.lastCheck {
+                    Text("Last checked \(date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            Text("Open whoburnedmore automatically when you sign in to this Mac.")
-                .font(.caption).foregroundStyle(.secondary)
-
-            SectionHeader("Updates")
-            Toggle("Automatically check for updates", isOn: Binding(
-                get: { updates.automaticallyChecksForUpdates },
-                set: { updates.setAutomaticallyChecksForUpdates($0) }
-            ))
-            Toggle("Download and install updates automatically", isOn: Binding(
-                get: { updates.automaticallyDownloadsUpdates },
-                set: { updates.setAutomaticallyDownloadsUpdates($0) }
-            ))
-            .disabled(!updates.allowsAutomaticUpdates)
-            Button("Check for Updates…") { updates.checkForUpdates() }
-                .disabled(!updates.canCheckForUpdates)
-            Text("Checks at most once per day. whoburnedmore asks before installing unless automatic updates are enabled.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Review setup…") { OnboardingWindow.show(model: model, settings: settings) }
+            }
 
             SectionHeader("Permissions")
             Toggle("Claude limits access", isOn: Binding(
@@ -624,15 +610,5 @@ struct MenuBarPreviewLine: View {
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
         }
         .padding(.top, 2)
-    }
-}
-
-/// SMAppService wrapper (kept tiny so panes stay testable).
-import ServiceManagement
-
-enum LaunchAtLogin {
-    static var isEnabled: Bool { SMAppService.mainApp.status == .enabled }
-    static func set(_ on: Bool) {
-        if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
     }
 }

@@ -123,6 +123,7 @@ public final class SettingsStore: ObservableObject {
         claudeLimitsEnabled = Self.bool(d, Keys.claudeLimitsEnabled, legacyPermissions)
         notificationsEnabled = Self.bool(d, Keys.notificationsEnabled, legacyPermissions)
         onboardingDone = didCompleteOnboarding
+        startupSetupReviewed = Self.bool(d, Keys.startupSetupReviewed, false)
         if legacyPermissions {
             d.set(claudeLimitsEnabled, forKey: Keys.claudeLimitsEnabled)
             d.set(notificationsEnabled, forKey: Keys.notificationsEnabled)
@@ -177,6 +178,7 @@ public final class SettingsStore: ObservableObject {
     @Published public var syncEnabled: Bool { didSet { d.set(syncEnabled, forKey: Keys.syncEnabled) } }
     @Published public var claudeLimitsEnabled: Bool { didSet { d.set(claudeLimitsEnabled, forKey: Keys.claudeLimitsEnabled) } }
     @Published public var notificationsEnabled: Bool { didSet { d.set(notificationsEnabled, forKey: Keys.notificationsEnabled) } }
+    @Published public var startupSetupReviewed: Bool { didSet { d.set(startupSetupReviewed, forKey: Keys.startupSetupReviewed) } }
     @Published public var onboardingDone: Bool { didSet { d.set(onboardingDone, forKey: Keys.onboardingDone) } }
 
     /// Only active items participate in rendering; hidden choices are retained.
@@ -252,6 +254,7 @@ public final class SettingsStore: ObservableObject {
         public static let syncEnabled = "sync.enabled"
         public static let claudeLimitsEnabled = "permissions.claudeLimits"
         public static let notificationsEnabled = "permissions.notifications"
+        public static let startupSetupReviewed = "setup.startupReviewed"
         public static let onboardingDone = "onboarding.done"
         public static let all: [String] = [
             textMode, metricSlot1, metricSlot2, metricSlot3, menuBarItemCount,
@@ -261,7 +264,7 @@ public final class SettingsStore: ObservableObject {
             providerClaude, providerCodex, providerCursor, providerVscode, providerLongtail, providerCopilot, providerGemini, primaryProvider,
             warnThreshold, criticalThreshold, notifyThresholds, notifyReset, notifyForecast,
             notifyOvertaken, digestEnabled, digestHour, limitsRefresh, syncEnabled,
-            claudeLimitsEnabled, notificationsEnabled, onboardingDone,
+            claudeLimitsEnabled, notificationsEnabled, onboardingDone, startupSetupReviewed,
         ]
     }
 

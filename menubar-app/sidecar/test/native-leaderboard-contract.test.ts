@@ -63,13 +63,19 @@ describe("native explicit permission contract", () => {
 
     expect(model).toContain("settings.claudeLimitsEnabled");
     expect(model).toContain("settings.notificationsEnabled");
-    expect(onboarding).toContain("Launch at login");
+    const startup = await readFile("Sources/BurnBar/StartupOptions.swift", "utf8");
+    expect(onboarding).toContain("StartupOptions()");
+    expect(settings).toContain("StartupOptions()");
+    expect(startup).toContain("Launch at login");
+    expect(startup).toContain("SMAppService.openSystemSettingsLoginItems()");
+    expect(startup).toContain("updates.select($0)");
+    expect(onboarding).toContain("settings.startupSetupReviewed = true");
     expect(onboarding).toContain("Enable notifications");
     expect(onboarding).toContain("Enable Claude limits");
     expect(onboarding).toContain("Codex limits are read locally");
-    expect(onboarding).toContain('HStack(spacing: 8) {\n                BurnFlame');
-    expect(onboarding).toContain('LazyVGrid(columns: [GridItem(.adaptive(minimum: 120)');
-    expect(onboarding).toContain('alignment: .leading, spacing: 8) {\n                ForEach(tools');
+    expect(onboarding).toContain("model.setNotificationsEnabled($0)");
+    expect(onboarding).toContain("model.setClaudeLimitsEnabled(enabled)");
+    expect(onboarding).toContain("model.setLeaderboardSyncEnabled($0)");
     expect(settings).toContain("Claude limits access");
     expect(settings).toContain("Notification permission");
   });

@@ -1,6 +1,6 @@
 {
   "name": "@whoburnedmore/burnbar",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "type": "module",
   "description": "whoburnedmore — native macOS menu bar app for live AI token burn + usage limits. Swift shell + bun-compiled sidecar.",

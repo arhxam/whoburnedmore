@@ -36,6 +36,21 @@ final class SettingsStoreTests: XCTestCase {
         return d
     }
 
+    func testUpgradeInvitationDismissalPersistsWithoutGrantingPermissions() {
+        let defaults = freshDefaults()
+        let previous = SettingsStore(defaults: defaults)
+        previous.onboardingDone = true
+        let upgraded = SettingsStore(defaults: defaults)
+        XCTAssertFalse(upgraded.startupSetupReviewed)
+        upgraded.startupSetupReviewed = true
+        let reopened = SettingsStore(defaults: defaults)
+        XCTAssertTrue(reopened.startupSetupReviewed)
+        XCTAssertTrue(reopened.onboardingDone)
+        XCTAssertFalse(reopened.notificationsEnabled)
+        XCTAssertFalse(reopened.claudeLimitsEnabled)
+        XCTAssertFalse(reopened.syncEnabled)
+    }
+
     func testSettingsStoreDefaults() {
         let s = SettingsStore(defaults: freshDefaults())
         XCTAssertEqual(s.textMode, .sessionStatus) // new default

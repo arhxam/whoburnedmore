@@ -1,6 +1,20 @@
 import Foundation
 
 public struct UpdatePreferences: Equatable, Sendable {
+    public enum Mode: CaseIterable, Sendable {
+        case manual, askFirst, automatic
+    }
+
+    public var mode: Mode {
+        guard automaticallyChecksForUpdates else { return .manual }
+        return automaticallyDownloadsUpdates ? .automatic : .askFirst
+    }
+
+    public mutating func select(_ mode: Mode) {
+        setAutomaticallyChecksForUpdates(mode != .manual)
+        setAutomaticallyDownloadsUpdates(mode == .automatic)
+    }
+
     public static let recommendedDefaults = UpdatePreferences(
         automaticallyChecksForUpdates: true,
         automaticallyDownloadsUpdates: false,

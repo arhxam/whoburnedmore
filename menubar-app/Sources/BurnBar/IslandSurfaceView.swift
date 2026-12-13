@@ -83,8 +83,11 @@ struct IslandSurfaceView: View {
                 .padding(.top, presentation.layout.notchFrame?.height ?? 4)
             Divider()
             if renderStatic {
-                dashboard.fixedSize(horizontal: false, vertical: true)
-                    .frame(maxHeight: .infinity, alignment: .top).clipped()
+                GeometryReader { viewport in
+                    dashboard.fixedSize(horizontal: false, vertical: true)
+                        .frame(width: viewport.size.width, height: viewport.size.height, alignment: .top)
+                        .clipped()
+                }
             } else {
                 ScrollView { dashboard }
             }
@@ -109,8 +112,14 @@ struct IslandSurfaceView: View {
     }
 
     private var dashboard: some View {
-        IslandDashboard(model: model, settings: settings, openSettings: openSettings)
-            .frame(maxWidth: .infinity, alignment: .top)
+        VStack(spacing: 0) {
+            DashboardReminders {
+                onToggle()
+                OnboardingWindow.show(model: model, settings: settings)
+            }
+            IslandDashboard(model: model, settings: settings, openSettings: openSettings)
+                .frame(maxWidth: .infinity, alignment: .top)
+        }
     }
 
     private func openSettings(_ pane: SettingsRootView.Pane?) {
