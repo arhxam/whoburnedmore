@@ -345,5 +345,9 @@ export async function collectVscodeAgent(
     entries: bucketsToEntries(opts.tool, byKey.values()),
     found: true,
     filesScanned: res.filesRead,
+    // A task file skipped for size or permissions leaves this scan partial:
+    // keep its rows, but flag it like a timeout so request fingerprints are
+    // never lowered on its account (same rule as the native Claude reader).
+    ...(res.skipped || res.permissionDenied ? { timedOut: true } : {}),
   };
 }

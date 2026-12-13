@@ -206,6 +206,10 @@ export interface FileCacheResult<T> {
   /** Files skipped because the OS denied read access. Their usage is missing
    *  from `itemsByFile`, so the scan must not be treated as authoritative. */
   permissionDenied?: string[];
+  /** Files the whole-file path skipped because they were over the size cap or
+   *  could not be read. Their usage is missing from `itemsByFile` too, so the
+   *  scan must not be treated as authoritative either. */
+  skipped?: string[];
 }
 
 /**
@@ -244,6 +248,7 @@ export async function readFilesWithCache<T>(opts: {
   const fresh: Record<string, CachedFile<T>> = {};
   const itemsByFile: T[][] = [];
   const permissionDenied: string[] = [];
+  const skipped: string[] = [];
   let filesRead = 0;
 
   for (const f of opts.files) {
@@ -264,7 +269,9 @@ export async function readFilesWithCache<T>(opts: {
       continue; // vanished between listing and stat — skip
     }
     if (!opts.streamFile && size > maxFileBytes) {
-      // Never reuse an old cache row for a file that has since become hostile.
+      // Never reuse an old cache row for a file that has since become hostile,
+      // but report it: its usage is missing from this scan.
+      skipped.push(f);
       continue;
     }
     const hit = cached[f];
@@ -311,7 +318,9 @@ export async function readFilesWithCache<T>(opts: {
         saveCache(opts.cachePath, opts.version, { ...cached, ...fresh }, maxCacheBytes);
         return { itemsByFile: null, filesRead, timedOut: true };
       }
-      continue; // unreadable/oversized — skip and drop stale cache entry
+      // Unreadable/oversized: skip, drop the stale cache entry, and report it.
+      skipped.push(f);
+      continue;
     }
     const items = opts.parseFile(read.content, f);
     // Stat was taken BEFORE the read: if the file grew in between, the recorded
@@ -330,5 +339,6 @@ export async function readFilesWithCache<T>(opts: {
     filesRead,
     timedOut: false,
     ...(permissionDenied.length > 0 ? { permissionDenied } : {}),
+    ...(skipped.length > 0 ? { skipped } : {}),
   };
 }

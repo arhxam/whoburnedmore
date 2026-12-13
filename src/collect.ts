@@ -1022,14 +1022,17 @@ export function selectAmpEntries(
  * with an undercount — and tokscale's SQLite rows on machines with no logs.
  */
 export function selectDevinEntries(
-  native: Pick<NativeCollectResult, "found" | "timedOut" | "entries">,
+  native: Pick<NativeCollectResult, "found" | "timedOut" | "entries" | "permissionDenied">,
   tokscaleEntries: DailyUsageEntry[],
 ): { native: DailyUsageEntry[]; tokscale: DailyUsageEntry[] } {
   // A reader that threw reports found:false + timedOut:true; it may well have
   // had logs, so treat it as found (send nothing) rather than as "no logs".
   if (native.found || native.timedOut === true) {
+    // A scan flagged only because some logs were unreadable still has every
+    // readable session's rows; keep them (the flag only guards fingerprints).
+    const partialButRead = native.found && native.permissionDenied !== undefined;
     return {
-      native: native.timedOut ? [] : native.entries,
+      native: native.timedOut && !partialButRead ? [] : native.entries,
       tokscale: tokscaleEntries.filter((e) => e.tool !== DEVIN_TOOL),
     };
   }

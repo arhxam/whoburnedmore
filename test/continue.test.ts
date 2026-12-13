@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -185,6 +185,31 @@ describe("collectContinue — reads dev_data on disk", () => {
       });
       expect(result).toMatchObject({ entries: [], found: false, timedOut: true });
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("collectContinue — partial scans", () => {
+  const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
+  it.skipIf(!canDenyRead)("flags the scan non-authoritative when a ledger file can't be read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-continue-skip-"));
+    const okDir = join(dir, "dev_data", "0.2.0");
+    const lockedDir = join(dir, "dev_data", "0.1.0");
+    await mkdir(okDir, { recursive: true });
+    await mkdir(lockedDir, { recursive: true });
+    const line = JSON.stringify({ model: "gpt-5", promptTokens: 1, generatedTokens: 1, timestamp: ISO }) + "\n";
+    await writeFile(join(okDir, "tokensGenerated.jsonl"), line);
+    const locked = join(lockedDir, "tokensGenerated.jsonl");
+    await writeFile(locked, line);
+    await chmod(locked, 0o000);
+    try {
+      const res = await collectContinue({ continueDir: dir, cachePath: join(dir, "cache.json") });
+      expect(res.found).toBe(true);
+      expect(total(res.entries[0])).toBe(2);
+      expect(res.timedOut).toBe(true);
+    } finally {
+      await chmod(locked, 0o600).catch(() => undefined);
       await rm(dir, { recursive: true, force: true });
     }
   });

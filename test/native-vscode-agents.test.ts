@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -225,6 +225,38 @@ describe("collectVscodeAgent — reads task dirs on disk", () => {
       expect(empty.found).toBe(false);
       expect(empty.entries).toEqual([]);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("collectVscodeAgent — partial scans", () => {
+  // POSIX permission bits (and a non-root user) are needed to make a file unreadable.
+  const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
+  it.skipIf(!canDenyRead)("keeps the readable rows but flags the scan non-authoritative when a task file can't be read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-vscode-skip-"));
+    const extId = "saoudrizwan.claude-dev";
+    const ok = join(dir, extId, "tasks", "task-ok");
+    const locked = join(dir, extId, "tasks", "task-locked");
+    await mkdir(ok, { recursive: true });
+    await mkdir(locked, { recursive: true });
+    await writeFile(join(ok, "ui_messages.json"), JSON.stringify([apiReq({ ts: TS, tokensIn: 1, tokensOut: 1 })]));
+    const lockedFile = join(locked, "ui_messages.json");
+    await writeFile(lockedFile, JSON.stringify([apiReq({ ts: TS, tokensIn: 100, tokensOut: 10 })]));
+    await chmod(lockedFile, 0o000);
+    try {
+      const res = await collectVscodeAgent({
+        tool: "cline",
+        extIds: [extId],
+        roots: [dir],
+        env: { WHOBURNEDMORE_CONFIG_DIR: dir } as NodeJS.ProcessEnv,
+        cachePath: join(dir, "cache.json"),
+      });
+      expect(res.found).toBe(true);
+      expect(total(res.entries[0])).toBe(2);
+      expect(res.timedOut).toBe(true);
+    } finally {
+      await chmod(lockedFile, 0o600).catch(() => undefined);
       await rm(dir, { recursive: true, force: true });
     }
   });

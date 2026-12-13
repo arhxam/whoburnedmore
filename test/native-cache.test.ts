@@ -220,6 +220,8 @@ describe("readFilesWithCache — generic cache mechanics", () => {
       expect(parsed).toBe(false);
       expect(result.itemsByFile).toEqual([]);
       expect(result.filesRead).toBe(0);
+      // The skip is reported, so callers know the scan is partial.
+      expect(result.skipped).toEqual([oversized]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
