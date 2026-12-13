@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// This fixture has no Cursor cache. Keep an optional installed CLI out of it.
-vi.mock("../src/tokscale.js", () => ({
+// This fixture has no Cursor or Tokscale history. Keep optional CLI reads out of it.
+vi.mock("../src/tokscale.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/tokscale.js")>()),
   collectCursorViaTokscale: vi.fn(() => []),
+  collectTokscaleExtras: vi.fn(async () => ({ entries: [], ran: false, timedOut: false })),
 }));
 
 // Make the optional Cline/Roo and Continue readers throw. Before 0.9.25 the
