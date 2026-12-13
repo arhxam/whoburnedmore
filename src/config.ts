@@ -187,6 +187,19 @@ export function saveAuth(
 }
 
 /**
+ * Forget this machine's link to an account entirely: the CLI token, handle,
+ * refresh token and device-binding marker. Used by `remove`, where keeping the
+ * refresh token would let a still-running sync sign itself back in. Everything
+ * else (the machine key, preferences) is kept.
+ */
+export function forgetAccount(dir: string = defaultConfigDir()): void {
+  const config = loadConfig(dir);
+  if (!config) return;
+  const { cliToken: _t, handle: _h, refreshToken: _r, deviceBoundAt: _d, ...rest } = config;
+  saveConfig(dir, rest);
+}
+
+/**
  * Drop the stored CLI token + handle (e.g. after the server rejects it as
  * expired/invalid), preserving everything else so the machine can re-sign-in.
  */

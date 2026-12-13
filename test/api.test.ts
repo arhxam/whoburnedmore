@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  readJson,
   apiBase,
   bindDeviceKey,
   isOpenableUrl,
@@ -379,5 +380,26 @@ describe("network resilience", () => {
       ),
     );
     await expect(submit("cli-jwt", payload)).rejects.toThrow(/too large/);
+  });
+});
+
+describe("readJson — response bodies the CLI can't use", () => {
+  it("treats a 204 with no body as an empty object", async () => {
+    await expect(readJson(new Response(null, { status: 204 }))).resolves.toEqual({});
+  });
+
+  it("turns a non-UTF-8 5xx page into a plain message, not a decoder error", async () => {
+    const res = new Response(new Uint8Array([0xff, 0xfe, 0xfd]), { status: 502 });
+    await expect(readJson(res)).rejects.toThrow(/temporarily unavailable/);
+  });
+
+  it("turns a body that fails mid-read into a plain message", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"ok":'));
+        controller.error(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+      },
+    });
+    await expect(readJson(new Response(body, { status: 200 }))).rejects.toThrow(/couldn't read the leaderboard server's response/);
   });
 });
