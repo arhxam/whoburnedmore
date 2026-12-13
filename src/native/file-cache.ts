@@ -236,6 +236,11 @@ export async function readFilesWithCache<T>(opts: {
   streamFile?: (path: string) => Promise<
     { ok: true; items: T[] } | { ok: false; reason: string }
   >;
+  /** Use `streamFile` only for files over the text cap; read the rest whole.
+   *  A file the stream can't finish (other than the deadline) is reported in
+   *  `skipped` instead of failing the whole pass. For rollups that can live
+   *  with one missing file, unlike the usage readers. */
+  streamOversizedOnly?: boolean;
   deadline: number;
   now?: () => number;
   maxFileBytes?: number;
@@ -251,16 +256,20 @@ export async function readFilesWithCache<T>(opts: {
   const skipped: string[] = [];
   let filesRead = 0;
 
+  // Strict streaming (the usage readers): every file goes through streamFile and
+  // any failure aborts the pass. Lenient (streamOversizedOnly): only oversized
+  // files stream, and a failed one is skipped and reported.
+  const strictStream = Boolean(opts.streamFile) && !opts.streamOversizedOnly;
   for (const f of opts.files) {
     let size: number;
     let mtimeMs: number;
     try {
-      const s = opts.streamFile ? await lstat(f) : await stat(f);
-      if (opts.streamFile && !s.isFile()) throw new Error("Not a regular transcript");
+      const s = strictStream ? await lstat(f) : await stat(f);
+      if (strictStream && !s.isFile()) throw new Error("Not a regular transcript");
       size = s.size;
       mtimeMs = s.mtimeMs;
     } catch {
-      if (opts.streamFile) {
+      if (strictStream) {
         const progress = { ...cached, ...fresh };
         delete progress[f];
         saveCache(opts.cachePath, opts.version, progress, maxCacheBytes);
@@ -268,7 +277,8 @@ export async function readFilesWithCache<T>(opts: {
       }
       continue; // vanished between listing and stat — skip
     }
-    if (!opts.streamFile && size > maxFileBytes) {
+    const streamThis = strictStream || (opts.streamFile !== undefined && size > maxFileBytes);
+    if (!streamThis && size > maxFileBytes) {
       // Never reuse an old cache row for a file that has since become hostile,
       // but report it: its usage is missing from this scan.
       skipped.push(f);
@@ -286,13 +296,17 @@ export async function readFilesWithCache<T>(opts: {
       saveCache(opts.cachePath, opts.version, { ...cached, ...fresh }, maxCacheBytes);
       return { itemsByFile: null, filesRead, timedOut: true };
     }
-    if (opts.streamFile) {
+    if (streamThis && opts.streamFile) {
       const streamed = await opts.streamFile(f).catch(() => ({ ok: false as const, reason: "unreadable" }));
       if (!streamed.ok && streamed.reason === "permission-denied") {
         // One unreadable transcript must not disable the whole reader. Skip it
         // WITHOUT caching anything, so a later chmod/chown (which changes
         // neither size nor mtime) is picked up on the very next run.
         permissionDenied.push(f);
+        continue;
+      }
+      if (!streamed.ok && !strictStream && streamed.reason !== "timed-out") {
+        skipped.push(f);
         continue;
       }
       if (!streamed.ok) {

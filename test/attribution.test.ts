@@ -10,8 +10,10 @@ import {
   createCodexContext,
   createFileContext,
   listTranscripts,
+  parseClaudeAttrFile,
   processCodexRecord,
   processRecord,
+  streamAttrFile,
 } from "../src/attribution.js";
 
 const assistant = (over: Record<string, unknown> = {}) => ({
@@ -424,6 +426,31 @@ describe("collectAttribution partial scans", () => {
     } finally {
       await chmod(locked, 0o600).catch(() => undefined);
       await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("streamAttrFile (transcripts too large to read whole)", () => {
+  it("produces the same rollup as the whole-file parser, dropping only an oversized line", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-attr-stream-"));
+    try {
+      const tool = (id: string) => assistant({
+        requestId: `req-${id}`,
+        message: {
+          ...assistant().message,
+          id: `msg-${id}`,
+          content: [{ type: "tool_use", id: `tu-${id}`, name: "Read", input: {} }],
+        },
+      });
+      const lines = [tool("a"), tool("b"), tool("b"), assistant({ isSidechain: true })]
+        .map((r) => JSON.stringify(r));
+      const content = `${lines.join("\n")}\n`;
+      const path = join(dir, "s.jsonl");
+      await writeFile(path, content);
+      const streamed = await streamAttrFile(path, "claude", Date.now() + 10_000);
+      expect(streamed).toEqual({ ok: true, items: parseClaudeAttrFile(content) });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

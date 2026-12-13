@@ -4,6 +4,7 @@ import type { AgentStat, SkillStat, ToolStat } from "./shared.js";
 import { NATIVE_READ_BUDGET_MS, resolveClaudeProjectDirs } from "./native/claude.js";
 import { resolveCodexSessionsDirs } from "./native/codex.js";
 import { nativeCachePath, readFilesWithCache } from "./native/file-cache.js";
+import { readJsonlStream } from "./native/jsonl-stream.js";
 
 // ccusage gives tokens by tool/model, but not which tools/skills/MCP servers you
 // actually invoke, how much runs inside subagents, or how reliable your tools
@@ -632,6 +633,37 @@ export function parseCodexAttrFile(content: string): AttrFileAgg[] {
   return [serializeAcc(acc)];
 }
 
+/**
+ * Stream one transcript too large to read whole (heavy users have Claude
+ * sessions of several hundred MB). Same per-record processing as the whole-file
+ * parsers; a single line over the per-line cap (a huge pasted file or tool
+ * result) is dropped, which costs this rollup at most that one record.
+ */
+export async function streamAttrFile(
+  path: string,
+  kind: "claude" | "codex",
+  deadline: number,
+): Promise<{ ok: true; items: AttrFileAgg[] } | { ok: false; reason: string }> {
+  const acc = createAccumulator();
+  const claudeCtx = kind === "claude" ? createFileContext() : null;
+  const codexCtx = kind === "codex" ? createCodexContext() : null;
+  const read = await readJsonlStream(
+    path,
+    (line) => {
+      if (!line) return;
+      try {
+        const record = JSON.parse(line);
+        if (claudeCtx) processRecord(record, acc, claudeCtx);
+        else if (codexCtx) processCodexRecord(record, acc, codexCtx);
+      } catch {
+        /* malformed line — skip */
+      }
+    },
+    { deadline, skipOversizedLine: () => true },
+  );
+  return read.ok ? { ok: true, items: [serializeAcc(acc)] } : read;
+}
+
 /** Hard bound on how many transcripts one walk will stat before giving up. */
 const MAX_WALK_FILES = 200_000;
 
@@ -708,13 +740,17 @@ export async function collectAttribution(
   const deadline = Date.now() + TIME_BUDGET_MS;
   let complete = true;
 
-  const mergeInto = (res: { itemsByFile: AttrFileAgg[][] | null; skipped?: string[] }): void => {
+  const mergeInto = (res: {
+    itemsByFile: AttrFileAgg[][] | null;
+    skipped?: string[];
+    permissionDenied?: string[];
+  }): void => {
     if (!res.itemsByFile) {
       complete = false; // timed out — progress persisted, resume next tick
       return;
     }
     // A file skipped for size or permissions is missing from the rollup.
-    if (res.skipped) complete = false;
+    if (res.skipped || res.permissionDenied) complete = false;
     for (const perFile of res.itemsByFile) for (const agg of perFile) mergeAgg(acc, agg);
   };
   const list = (dirs: string[]): string[] => {
@@ -739,6 +775,8 @@ export async function collectAttribution(
         cachePath: nativeCachePath("attribution-claude", env),
         version: ATTRIBUTION_CACHE_VERSION,
         parseFile: parseClaudeAttrFile,
+        streamFile: (path) => streamAttrFile(path, "claude", deadline),
+        streamOversizedOnly: true,
         deadline,
       });
       mergeInto(res);
@@ -751,6 +789,8 @@ export async function collectAttribution(
         cachePath: nativeCachePath("attribution-codex", env),
         version: ATTRIBUTION_CACHE_VERSION,
         parseFile: parseCodexAttrFile,
+        streamFile: (path) => streamAttrFile(path, "codex", deadline),
+        streamOversizedOnly: true,
         deadline,
       });
       mergeInto(res);
