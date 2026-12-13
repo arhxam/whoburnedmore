@@ -89,3 +89,18 @@ describe("confirmAnswer", () => {
     expect(confirmAnswer("sure", true)).toBe(false);
   });
 });
+
+describe("flags that would be ignored while the run still uploads", () => {
+  it("refuses the retired --token flag on every command", () => {
+    expect(check("--token=abc")).toMatch(/no longer accepted/);
+    expect(check("link", "--token", "abc")).toMatch(/no longer accepted/);
+    expect(check("sync", "--token=abc")).toMatch(/no longer accepted/);
+  });
+
+  it("refuses a join password without an org", () => {
+    expect(check("--pass=x")).toMatch(/only works together with --org/);
+    expect(check("--code", "x")).toMatch(/only works together with --org/);
+    expect(check("--org=acme", "--pass=x")).toBeNull();
+    expect(check("sync", "--watch", "--org", "acme", "--code", "x")).toBeNull();
+  });
+});

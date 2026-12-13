@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 
 /** Read one regular file without following symlinks or crossing a byte ceiling. */
 export function readTextFileSyncCapped(path: string, maxBytes: number): string | null {
@@ -56,11 +56,17 @@ export function writePrivateFileAtomic(path: string, content: string, maxBytes: 
   const dir = dirname(path);
   let tmp: string | null = null;
   try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Windows and some mounted filesystems do not expose POSIX modes.
+    const created = mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Tighten the directory only when it's ours: one this call created, or our
+    // own `whoburnedmore` folder (an older CLI may have made it 0755). A
+    // WHOBURNEDMORE_CONFIG_DIR pointed at a shared volume or $HOME must not be
+    // locked down to 0700 under other services.
+    if (created !== undefined || basename(dir) === "whoburnedmore") {
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        // Windows and some mounted filesystems do not expose POSIX modes.
+      }
     }
     tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
     writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });

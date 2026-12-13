@@ -1015,3 +1015,36 @@ describe("dedupe before send (prevents API duplicate-key 500s)", () => {
     expect(out[0].costUSD).toBe(1.5);
   });
 });
+
+describe("ccusage mapping robustness", () => {
+  const now = Date.parse("2026-12-02T12:00:00Z");
+  it("skips null and non-object entries instead of throwing", () => {
+    const json = {
+      daily: [
+        null,
+        42,
+        { date: "2026-12-01", modelBreakdowns: [null, { modelName: "claude-sonnet-4-5", inputTokens: 10, outputTokens: 5, cacheCreationTokens: 0, cacheReadTokens: 0, cost: 0.01 }] },
+        { date: "2026-12-01", totalCost: 0.02, models: { "gpt-5": null, "gpt-5.1": { inputTokens: 7, outputTokens: 3, cacheCreationTokens: 0, cacheReadTokens: 0 } } },
+      ],
+    };
+    const rows = mapCcusageDaily("claude", json, now);
+    expect(rows.map((r) => r.model).sort()).toEqual(["claude-sonnet-4-5", "gpt-5.1"]);
+    expect(mapCcusageSessions({ session: [null, "x"] })).toEqual([]);
+  });
+
+  it("keeps ccusage's 1-hour cache writes, capped at total cache writes", () => {
+    const rows = mapCcusageDaily("claude", {
+      daily: [{ date: "2026-12-01", modelBreakdowns: [
+        { modelName: "claude-opus-4-5", inputTokens: 1, outputTokens: 1, cacheCreationTokens: 100, cacheCreation1hTokens: 60, cacheReadTokens: 0, cost: 1 },
+        { modelName: "claude-sonnet-4-5", inputTokens: 1, outputTokens: 1, cacheCreationTokens: 10, cacheCreation1hTokens: 99, cacheReadTokens: 0, cost: 1 },
+        { modelName: "claude-haiku-4-5", inputTokens: 1, outputTokens: 1, cacheCreationTokens: 10, cacheReadTokens: 0, cost: 1 },
+      ] }],
+    }, now);
+    const byModel = Object.fromEntries(rows.map((r) => [r.model, r.cacheCreation1hTokens]));
+    expect(byModel).toEqual({ "claude-opus-4-5": 60, "claude-sonnet-4-5": 10, "claude-haiku-4-5": undefined });
+  });
+
+  it("does not retry a maxBuffer overflow (deterministic)", () => {
+    expect(isRetryableCcusageFailure({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" })).toBe(false);
+  });
+});

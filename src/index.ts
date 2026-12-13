@@ -55,6 +55,7 @@ import {
   autoSyncOptedOut,
   clearAuth,
   defaultConfigDir,
+  forgetAccount,
   deviceKeyHash,
   ensureAnonKey,
   loadConfig,
@@ -340,6 +341,11 @@ async function run(flags: Flags): Promise<void> {
   if (flags.dryRun) {
     console.log(pc.dim("\n  --dry-run: this exact payload would be sent, nothing else:\n"));
     console.log(JSON.stringify(payload, null, 2));
+    if (!payload.deviceKeyHash) {
+      // A machine that has never synced has no key yet. The first real run
+      // creates one, binds it to your account, and adds its hash to the payload.
+      console.log(pc.dim("\n  (A first real run also binds this machine to your account and adds a deviceKeyHash.)"));
+    }
     return;
   }
 
@@ -593,7 +599,7 @@ async function submitSignedIn(
       );
       // Verifying uploads a per-request breakdown, so Enter must not opt in.
       if (process.stdin.isTTY && (await confirm("  Verify now?", false))) {
-        await runVerify();
+        await runVerify({ alreadyConfirmed: true });
         afterSubmitChores(flags);
         return;
       }
@@ -815,7 +821,7 @@ function waitOrAbort(ms: number, signal: AbortSignal): Promise<void> {
  * nohup); set WHOBURNEDMORE_CONFIG_DIR to a persistent path so the machine
  * identity survives container restarts.
  */
-async function runDaemon(): Promise<void> {
+async function runDaemon(scope: Pick<Flags, "board" | "org" | "orgCode"> = {}): Promise<void> {
   // A fresh VM may go straight to `daemon` without ever running once, so make
   // sure this machine has an identity to own its dashboard.
   ensureAnonKey();
@@ -847,7 +853,9 @@ async function runDaemon(): Promise<void> {
     wait: (ms) => waitOrAbort(ms, controller.signal),
     runOnce: async () => {
       rotateLogIfLarge();
-      await run({ dryRun: false, noSubmit: false, local: false, quiet: true });
+      // Carry `--board`/`--org`/`--pass` through, so `sync --watch --org=acme`
+      // keeps submitting into the org like a one-off `sync --org=acme` does.
+      await run({ ...scope, dryRun: false, noSubmit: false, local: false, quiet: true });
       // A quiet run on an unlinked machine no-ops silently by design (never
       // prompt, never submit unauthenticated) — but the daemon must not log
       // that as "synced" forever. No stored token after the run means nothing
@@ -871,7 +879,7 @@ async function runDaemon(): Promise<void> {
  * operator review. Local logs are unsigned, so this evidence never auto-relists
  * an account by itself. Requires sign-in (it's tied to the moderated account).
  */
-async function runVerify(): Promise<void> {
+async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<void> {
   printBanner();
   console.log();
   console.log(pc.bold("  Verify your usage to get back on the leaderboard."));
@@ -886,8 +894,10 @@ async function runVerify(): Promise<void> {
   const auth = await requireSignedIn("verify");
   if (!auth) return;
 
-  if (process.stdin.isTTY) {
-    const ok = await confirm("\n  Send this breakdown to verify your usage?");
+  // Uploading a per-request breakdown is a publish step, so Enter means no.
+  // Skip the question when the user just answered "Verify now?" with yes.
+  if (process.stdin.isTTY && !opts.alreadyConfirmed) {
+    const ok = await confirmDefaultNo("\n  Send this breakdown to verify your usage?");
     if (!ok) {
       console.log(pc.dim("  Cancelled — nothing was sent."));
       return;
@@ -1090,15 +1100,25 @@ async function runRemove(): Promise<void> {
     }
     throw err;
   }
+  let syncOff = true;
   try {
     uninstallAutoSync();
   } catch {
-    /* best-effort — the deletion already happened; sync would just re-add data */
+    syncOff = false;
   }
-  clearAuth();
+  // Forget the refresh token and device binding too, not just the access token:
+  // otherwise any sync still running (a `daemon` under systemd, a job the
+  // uninstall above couldn't remove) mints a new token from the refresh token
+  // and uploads the whole history again.
+  forgetAccount();
   console.log(
-    pc.green(`  ✓ Deleted your usage data (${res.deletedDays} day${res.deletedDays === 1 ? "" : "s"}) and turned off background sync.`),
+    pc.green(
+      `  ✓ Deleted your usage data (${res.deletedDays} day${res.deletedDays === 1 ? "" : "s"})${syncOff ? " and turned off background sync" : ""}.`,
+    ),
   );
+  if (!syncOff) {
+    console.log(pc.yellow("  Background sync couldn't be removed automatically; run `npx whoburnedmore uninstall-sync`."));
+  }
   console.log(pc.dim("  Run `npx whoburnedmore` anytime to start fresh."));
 }
 
@@ -1160,7 +1180,7 @@ async function main(): Promise<void> {
       await linkServerInstall(await readServerInstallToken());
       break;
     case "daemon":
-      await runDaemon();
+      await runDaemon({ board: flags.board, org: flags.org, orgCode: flags.orgCode });
       break;
     case "verify":
       await runVerify();
@@ -1230,9 +1250,11 @@ function printHelp(): void {
   this machine to your account — your usage lands on the leaderboard under your
   handle. Background sync is on by default: your page then refreshes automatically
   every 15 min (\`uninstall-sync\` to stop); run \`private\`/\`remove\` to pull it. Only
-  daily aggregate numbers (date, tool, model, token counts, est. cost) ever leave
-  your machine — never prompts, code, or file names. With --local, nothing leaves
-  your machine at all.
+  aggregate numbers leave your machine: daily totals per tool and model (tokens,
+  est. cost, requests), time-window totals, tool/skill names with counts, and
+  main-agent/subagent totals, plus timezone and device metadata. Never prompts,
+  code, file names or project names. --dry-run shows the exact payload; with
+  --local, nothing leaves your machine at all.
 
   ${pc.bold("servers & VMs")}
     Generate a one-time \`link\` command from your profile on ${PUBLIC_PRODUCT_NAME}.com and

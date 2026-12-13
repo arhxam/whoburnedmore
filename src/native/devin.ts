@@ -331,6 +331,9 @@ export async function collectDevinNative(
     entries,
     found: true,
     filesScanned: res.filesRead,
-    ...(res.permissionDenied ? { permissionDenied: res.permissionDenied } : {}),
+    // A skipped (unreadable) log leaves this scan partial: keep its rows, but
+    // flag it like a timeout so request fingerprints are never lowered on its
+    // account (same rule as the native Claude reader).
+    ...(res.permissionDenied ? { timedOut: true, permissionDenied: res.permissionDenied } : {}),
   };
 }

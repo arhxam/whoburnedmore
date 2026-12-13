@@ -3,6 +3,7 @@ import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  forgetAccount,
   autoSyncOptedOut,
   clearAuth,
   defaultConfigDir,
@@ -161,6 +162,20 @@ describe("config", () => {
       handle: "bob",
       refreshToken: "refresh-123",
     });
+  });
+
+  it("forgetAccount drops every credential so nothing can sign back in after `remove`", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wbm-test-"));
+    saveConfig(dir, {
+      anonKey: "k".repeat(64),
+      cliToken: "tok-123",
+      handle: "bob",
+      refreshToken: "refresh-123",
+      deviceBoundAt: 123,
+      lastSyncAt: 99,
+    });
+    forgetAccount(dir);
+    expect(loadConfig(dir)).toEqual({ anonKey: "k".repeat(64), lastSyncAt: 99 });
   });
 
   it("clearAuth drops the access token + handle but preserves the refresh credential", () => {
