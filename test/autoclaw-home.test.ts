@@ -30,6 +30,20 @@ describe("autoclawHome", () => {
     expect(autoclawHome({ OPENCLAW_DIR: link }, h)).toBeNull();
   });
 
+  it("skips a shared default OpenClaw home unless an explicit directory replaces it", () => {
+    const h = home(true);
+    const dir = join(h, ".openclaw-autoclaw");
+    symlinkSync(dir, join(h, ".openclaw"), "junction");
+    expect(autoclawHome({}, h)).toBeNull();
+    expect(autoclawHome({ OPENCLAW_DIR: " , " }, h)).toBeNull();
+    expect(autoclawHome({ OPENCLAW_DIR: "~/other" }, h)).toBe(dir);
+  });
+
+  it("recognizes home-relative entries in ccusage's directory list", () => {
+    const h = home(true);
+    expect(autoclawHome({ OPENCLAW_DIR: "~/other, ~/.openclaw-autoclaw" }, h)).toBeNull();
+  });
+
   it("still runs when OPENCLAW_DIR points elsewhere", () => {
     const h = home(true);
     expect(autoclawHome({ OPENCLAW_DIR: join(h, ".openclaw") }, h)).toBe(join(h, ".openclaw-autoclaw"));
