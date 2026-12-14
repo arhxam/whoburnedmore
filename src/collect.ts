@@ -19,6 +19,7 @@ import type {
 } from "./shared.js";
 import { AMP_TOOL, collectAmp } from "./amp.js";
 import { collectAttribution } from "./attribution.js";
+import { CAPY_TOOL, collectCapyNative } from "./capy.js";
 import { collectContinue } from "./continue.js";
 import { collectCursor } from "./cursor.js";
 import {
@@ -1162,6 +1163,16 @@ export async function collectAll(
     tick();
     return c;
   });
+  // Capy bills server-side, so it keeps no local log: its rows come from the
+  // organization's usage API. A no-op without CAPY_API_KEY (like an agent that
+  // isn't installed), no request at all under `--local`, and a failure
+  // contributes nothing instead of failing the sync or sending a short day.
+  const capyTask = collectCapyNative({ offline: opts?.offline })
+    .catch(() => ({ entries: [] as DailyUsageEntry[], found: false, timedOut: true }))
+    .then((r) => {
+      tick();
+      return r;
+    });
   // Tool/skill/subagent rollups from Claude Code transcripts (ccusage can't see
   // these). Async + yielding, so the loading bar keeps moving while it scans.
   // Per-session message counts join onto the session rollups by sessionId
@@ -1234,6 +1245,7 @@ export async function collectAll(
     devinResult,
     tokscaleExtras,
     ampResult,
+    capyResult,
   ] = await Promise.all([
     sourceTasks,
     sessionTask,
@@ -1247,6 +1259,7 @@ export async function collectAll(
     devinTask,
     tokscaleTask,
     ampTask,
+    capyTask,
   ]);
 
   const native = { claude: nativeClaude, codex: nativeCodex };
@@ -1289,6 +1302,10 @@ export async function collectAll(
       entries.push(...chosen);
       toolsFound.push(source);
     }
+  }
+  if (capyResult.found && capyResult.entries.length > 0) {
+    entries.push(...capyResult.entries);
+    toolsFound.push(CAPY_TOOL);
   }
   if (cursor.found) {
     entries.push(...cursor.entries);
