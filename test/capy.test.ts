@@ -7,6 +7,7 @@ import {
   CAPY_WINDOW_DAYS,
   aggregateCapySeries,
   collectCapyNative,
+  pickCapyMember,
   readCapyKey,
   type CapySeriesRow,
 } from "../src/capy.js";
@@ -236,7 +237,7 @@ const page = (items: CapySeriesRow[], cursor: string | null = null) =>
 
 const collect = (impl: typeof fetch, over: Record<string, unknown> = {}) =>
   collectCapyNative({
-    env: { CAPY_API_KEY: "capy_test_0000" },
+    env: { CAPY_API_KEY: "capy_test_0000", CAPY_USER_ID: "user_me" },
     home: "/nowhere",
     fetchImpl: impl,
     now: () => NOW,
@@ -271,7 +272,9 @@ describe("collectCapyNative", () => {
     expect(url.searchParams.get("from")).toBe(
       new Date(NOW - CAPY_WINDOW_DAYS * 86_400_000).toISOString().slice(0, 10),
     );
-    expect(url.searchParams.get("to")).toBe("2026-12-14");
+    // `to` is exclusive, so tomorrow: today's buckets must be read.
+    expect(url.searchParams.get("to")).toBe("2026-12-15");
+    expect(url.searchParams.getAll("userIds")).toEqual(["user_me"]);
   });
 
   it("follows the cursor until the API stops offering one", async () => {
@@ -330,7 +333,7 @@ describe("collectCapyNative", () => {
     const now = () => (++calls > 4 ? NOW + CAPY_READ_BUDGET_MS + 1 : NOW);
     const q = fetchQueue([page([row()], "1797033600000:abc"), page([row()])]);
     const res = await collectCapyNative({
-      env: { CAPY_API_KEY: "capy_test_0000" },
+      env: { CAPY_API_KEY: "capy_test_0000", CAPY_USER_ID: "user_me" },
       home: "/nowhere",
       fetchImpl: q.impl,
       now,
@@ -338,5 +341,66 @@ describe("collectCapyNative", () => {
     expect(q.calls).toHaveLength(1);
     // The single day read is also the boundary day, so it is not offered.
     expect(res.entries).toHaveLength(0);
+  });
+});
+
+const members = (items: Array<{ id: string; email?: string }>) =>
+  new Response(JSON.stringify({ items }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+
+describe("Capy member scoping (the key reads the whole organization)", () => {
+  const keyOnly = { CAPY_API_KEY: "capy_test_0000" };
+
+  it("scopes a one-person organization to its only member", async () => {
+    const q = fetchQueue([members([{ id: "user_solo", email: "me@example.com" }]), page([row()])]);
+    const res = await collect(q.impl, { env: keyOnly });
+    expect(q.calls.map((u) => u.pathname)).toEqual(["/api/v1/users", "/api/v1/usage/series"]);
+    expect(q.calls[1].searchParams.getAll("userIds")).toEqual(["user_solo"]);
+    expect(res.entries).toHaveLength(1);
+  });
+
+  it("sends nothing for a team organization when no member is chosen", async () => {
+    const q = fetchQueue([
+      members([
+        { id: "user_a", email: "a@example.com" },
+        { id: "user_b", email: "b@example.com" },
+      ]),
+    ]);
+    await expect(collect(q.impl, { env: keyOnly })).resolves.toEqual({ entries: [], found: false });
+    // The series (the team's spend) is never even requested.
+    expect(q.calls).toHaveLength(1);
+  });
+
+  it("picks the member CAPY_USER_EMAIL names, case-insensitively", async () => {
+    const q = fetchQueue([
+      members([
+        { id: "user_a", email: "a@example.com" },
+        { id: "user_b", email: "B@Example.com" },
+      ]),
+      page([row()]),
+    ]);
+    await collect(q.impl, { env: { ...keyOnly, CAPY_USER_EMAIL: "b@example.com" } });
+    expect(q.calls[1].searchParams.getAll("userIds")).toEqual(["user_b"]);
+  });
+
+  it("CAPY_USER_ID skips the member lookup", async () => {
+    const q = fetchQueue([page([row()])]);
+    await collect(q.impl);
+    expect(q.calls.map((u) => u.pathname)).toEqual(["/api/v1/usage/series"]);
+  });
+
+  it("a rejected member lookup is a clean no-op", async () => {
+    const q = fetchQueue([new Response("{}", { status: 403 })]);
+    await expect(collect(q.impl, { env: keyOnly })).resolves.toEqual({ entries: [], found: false });
+  });
+
+  it("pickCapyMember never guesses", () => {
+    expect(pickCapyMember([], {})).toBeNull();
+    expect(pickCapyMember([{ id: "u1" }, { id: "u2" }], {})).toBeNull();
+    expect(pickCapyMember([{ id: "u1", email: "x@y.z" }], { CAPY_USER_EMAIL: "nobody@y.z" })).toBeNull();
+    expect(pickCapyMember([{ id: "u1" }], {})).toBe("u1");
+    expect(pickCapyMember([{ id: "u1" }, { id: "u2" }], { CAPY_USER_ID: " u2 " })).toBe("u2");
   });
 });

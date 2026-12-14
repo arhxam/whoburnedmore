@@ -49,7 +49,7 @@ the descriptions above cover the usage payloads.
 ### Previewing and staying offline
 
 `--dry-run` prints the normal usage payload without submitting it; collection can still
-fetch pricing or Cursor usage. It does not preview verification (`verify --dry-run` is
+fetch pricing, Cursor usage or Capy usage. It does not preview verification (`verify --dry-run` is
 rejected). `--local` collects and renders an HTML dashboard offline, then may offer to
 publish in an interactive terminal. Decline that default-no prompt to keep the run
 offline. Accepting signs in and submits the normal usage payload.
