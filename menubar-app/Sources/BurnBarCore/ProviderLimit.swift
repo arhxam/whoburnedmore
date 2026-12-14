@@ -80,8 +80,8 @@ public enum ProviderLimits {
             return nil
         case .tightest:
             return limits
-                .filter { $0.headlinePercent != nil }
-                .max { ($0.headlinePercent ?? 0) < ($1.headlinePercent ?? 0) }
+                .filter { $0.busiestWindow != nil }
+                .max { ($0.busiestWindow?.percent ?? 0) < ($1.busiestWindow?.percent ?? 0) }
         case .provider(let id):
             return limits.first { $0.id == id && $0.hasData }
                 ?? hero(from: limits, choice: .tightest) // pinned provider offline → fall back

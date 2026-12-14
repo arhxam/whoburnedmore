@@ -31,6 +31,12 @@ final class AppModel: ObservableObject {
     @Published var openaiStatus: StatusPageState?
     @Published var streakDays: Int = 0
     @Published var collecting = false
+    @Published private(set) var collectionFailed = false
+    @Published private(set) var notificationsDenied = false
+    var collectionState: CollectionState {
+        CollectionState(hasSnapshot: summary != nil, partial: summary?.partial == true,
+                        collecting: collecting, failed: collectionFailed)
+    }
     @Published var lastUpdatedAt: Date?
 
     let settings: SettingsStore
@@ -39,6 +45,7 @@ final class AppModel: ObservableObject {
     private let claude = ClaudeUsageClient()
     private let wbm = WbmClient()
     private let notifier = Notifier()
+    private var codexEdge = ConfigurableAlertEdge()
     private var claudeEdge = ConfigurableAlertEdge()
     private var claudeSamples: [PercentSample] = []
     private var forecastAlarm = ForecastAlarm()
@@ -195,19 +202,6 @@ final class AppModel: ObservableObject {
             ]))
         }
 
-        // Token-only providers: any ENABLED tool we saw burn from today that has
-        // no live limit window (Cline/Roo/Continue, Gemini, Copilot, the long
-        // tail — and Claude/Codex too if their limits aren't wired) still gets a
-        // row, so flipping its toggle on visibly adds it to the panel.
-        let already = Set(out.map(\.id))
-        for tool in summary?.byToolToday ?? [] where tool.tokens > 0 {
-            let id = tool.tool.lowercased()
-            guard !already.contains(id), settings.providerEnabled(id) else { continue }
-            out.append(.init(id: id, name: Self.prettyProvider(id), metrics: [
-                .init(id: "\(id)-tok", label: "today", percent: nil,
-                      note: Formatters.compactTokens(tool.tokens)),
-            ]))
-        }
         return out
     }
 
@@ -328,8 +322,8 @@ final class AppModel: ObservableObject {
         started = true
         sidecar.onEvent = { [weak self] event in self?.handle(event) }
         sidecar.start()
-        if settings.notificationsEnabled && (settings.notifyThresholds || settings.notifyReset || settings.notifyForecast) {
-            notifier.requestPermission()
+        if settings.notificationsEnabled {
+            requestNotifications()
         }
 
         pollTask = Task { [weak self] in
@@ -341,7 +335,9 @@ final class AppModel: ObservableObject {
         }
         statusTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshServiceStatus()
+                if self?.settings.showStatusDot == true && self?.settings.showLimits == true {
+                    await self?.refreshServiceStatus()
+                }
                 try? await Task.sleep(for: .seconds(300))
             }
         }
@@ -385,11 +381,19 @@ final class AppModel: ObservableObject {
 
     // MARK: refresh paths
 
+    func refreshNow() {
+        sidecar.requestRefresh()
+        Task { await refreshRemote() }
+    }
+
     func setClaudeLimitsEnabled(_ enabled: Bool) async {
         settings.claudeLimitsEnabled = enabled
         guard enabled else {
             claudeState = .unavailable(reason: "Claude limits access is off")
             claudeForecastHit = nil
+            claudeSamples.removeAll()
+            claudeEdge = ConfigurableAlertEdge()
+            forecastAlarm = ForecastAlarm()
             return
         }
         if let state = await claude.fetch() {
@@ -399,7 +403,16 @@ final class AppModel: ObservableObject {
 
     func setNotificationsEnabled(_ enabled: Bool) {
         settings.notificationsEnabled = enabled
-        if enabled { notifier.requestPermission() }
+        notificationsDenied = false
+        if enabled { requestNotifications() }
+    }
+
+    private func requestNotifications() {
+        notifier.requestPermission { [weak self] granted in
+            guard let self, self.settings.notificationsEnabled else { return }
+            self.notificationsDenied = !granted
+            if !granted { self.settings.notificationsEnabled = false }
+        }
     }
 
     func setLeaderboardSyncEnabled(_ enabled: Bool) {
@@ -442,10 +455,10 @@ final class AppModel: ObservableObject {
         if let state = await claudeResult {
             acceptClaudeSample(state)
         }
-        lastUpdatedAt = Date()
     }
 
     private func acceptClaudeSample(_ incoming: ClaudeUsageState) {
+        guard settings.claudeLimitsEnabled else { return }
         let previousHasData: Bool
         if case .ready = claudeState { previousHasData = true }
         else { previousHasData = false }
@@ -457,7 +470,7 @@ final class AppModel: ObservableObject {
             incomingHasData: incomingHasData
         ) else { return }
         claudeState = incoming
-        if case .ready(let usage) = incoming { feedClaudeAlerts(usage) }
+        if case .ready = incoming { feedClaudeAlerts() }
     }
 
     private func refreshLeaderboard() async {
@@ -488,8 +501,11 @@ final class AppModel: ObservableObject {
         if case .ready = newWbm { recomputeStreak() }
     }
 
-    private func feedClaudeAlerts(_ usage: ClaudeUsage) {
-        let percent = usage.fiveHour?.utilization
+    private func feedClaudeAlerts() {
+        let percent = sessionPercent
+        if let percent, let last = claudeSamples.last, percent < last.percent {
+            claudeSamples.removeAll()
+        }
         let now = Date()
         if let percent {
             claudeSamples.append(PercentSample(at: now, percent: percent))
@@ -497,8 +513,9 @@ final class AppModel: ObservableObject {
         }
         claudeForecastHit = Forecast.limitHit(samples: claudeSamples, now: now)
 
+        if let hit = claudeForecastHit, let reset = sessionReset, hit >= reset { claudeForecastHit = nil }
         guard settings.notificationsEnabled else { return }
-        claudeEdge.thresholds = [settings.warnThreshold, settings.criticalThreshold]
+        claudeEdge.thresholds = alertThresholds
         for alert in claudeEdge.feed(percent) {
             let isReset = alert.kind == "reset"
             guard (isReset && settings.notifyReset) || (!isReset && settings.notifyThresholds) else { continue }
@@ -509,6 +526,20 @@ final class AppModel: ObservableObject {
            forecastAlarm.feed(forecastHit: claudeForecastHit, percent: percent, now: now),
            let hit = claudeForecastHit {
             notifier.deliverForecast(provider: "Claude", hitAt: hit)
+        }
+    }
+
+    private var alertThresholds: [Double] {
+        Array(Set([settings.warnThreshold, settings.criticalThreshold])).sorted()
+    }
+
+    private func feedCodexAlerts(_ limits: CodexLimits) {
+        let percent = [limits.primary, limits.secondary].compactMap { $0?.usedPercent }.max()
+        codexEdge.thresholds = alertThresholds
+        for alert in codexEdge.feed(percent) where settings.notificationsEnabled {
+            guard alert.kind == "reset" ? settings.notifyReset : settings.notifyThresholds else { continue }
+            notifier.deliver(provider: "Codex", kind: alert.kind, level: alert.level, percent: alert.percent,
+                             isCritical: Double(alert.level ?? 0) >= settings.criticalThreshold)
         }
     }
 
@@ -547,15 +578,15 @@ final class AppModel: ObservableObject {
         return StatusPageState.decode(from: data)
     }
 
-    private var lastDigestDay: String?
+    private var lastDigestDay: Date?
 
     private func maybeSendDigest() async {
         guard settings.notificationsEnabled, settings.digestEnabled, let s = summary else { return }
         let now = Date()
         let hour = Calendar.current.component(.hour, from: now)
-        let day = ISO8601DateFormatter().string(from: now).prefix(10)
-        guard hour >= settings.digestHour, lastDigestDay != String(day) else { return }
-        lastDigestDay = String(day)
+        let day = Calendar.current.startOfDay(for: now)
+        guard hour >= settings.digestHour, lastDigestDay != day else { return }
+        lastDigestDay = day
         var rank: Int?
         if case .ready(let p) = wbmState { rank = p.dailyRank }
         notifier.deliverDigest(tokens: s.today.totalTokens, costUSD: s.today.costUSD, dailyRank: rank)
@@ -617,8 +648,8 @@ final class AppModel: ObservableObject {
             if let markingTokens { liveSyncThrottle.markSynced(tokens: markingTokens) }
             signInCleared = false
             await refreshLeaderboardAfterSync()
+            guard settings.syncEnabled, started else { return }
             leaderboardSyncState = .synced(now)
-            lastUpdatedAt = now
         } else {
             let failure = Self.syncFailure(result.message)
             if failure.signInCleared {
@@ -685,6 +716,7 @@ final class AppModel: ObservableObject {
         switch event {
         case .snapshot(let s):
             summary = s
+            collectionFailed = false
             liveSyncThrottle.observe(tokens: s.today.totalTokens)
             sessionTokens = sessionMeter.feed(
                 todayTokens: s.today.totalTokens,
@@ -701,6 +733,7 @@ final class AppModel: ObservableObject {
                 incomingHasData: l.codex.present
             ), PublishedValuePolicy.shouldPublish(current: codexLimits, incoming: l.codex) {
                 codexLimits = l.codex
+                feedCodexAlerts(l.codex)
             }
             if let incoming = l.cursor,
                ProviderSamplePolicy.shouldAccept(
@@ -710,12 +743,19 @@ final class AppModel: ObservableObject {
                 cursorLimits = incoming
             }
         case .alert(let kind, let provider, let level, let percent):
+            // Codex uses the user's thresholds above, never the fixed
+            // sidecar defaults in addition to them.
+            guard provider != "codex" else { return }
             let isReset = kind == "reset"
             if settings.notificationsEnabled && ((isReset && settings.notifyReset) || (!isReset && settings.notifyThresholds)) {
                 let isCritical = Double(level ?? 0) >= settings.criticalThreshold
                 notifier.deliver(provider: provider.capitalized, kind: kind, level: level, percent: percent, isCritical: isCritical)
             }
-        case .status(let isCollecting, _, let error):
+        case .status(let isCollecting, let collectedAt, let error):
+            if !isCollecting {
+                if collectionFailed != (error != nil) { collectionFailed = error != nil }
+                if error == nil, let date = Formatters.parseISO(collectedAt) { lastUpdatedAt = date }
+            }
             if PublishedValuePolicy.shouldPublish(current: collecting, incoming: isCollecting) {
                 collecting = isCollecting
             }

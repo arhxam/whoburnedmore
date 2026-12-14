@@ -30,7 +30,10 @@ describe("native daily leaderboard contract", () => {
     expect(islandSurface).toContain("profile.leaderboardContext");
     expect(islandSurface).toContain("profile.dailyLeader");
     expect(islandSurface).toContain('Text("Your rank")');
-    expect(islandSurface).toContain("Text(Formatters.compactTokens(day.tokens))");
+    expect(islandSurface).toContain("Text(day.tokens.formatted())");
+    expect(islandSurface).toContain("settings.showTools");
+    expect(islandSurface).toContain("settings.showWbm");
+    expect(islandSurface).toContain("settings.showBurn");
     expect(islandSurface).not.toContain('sectionLabel("Today by tool")');
     expect(app).toContain("state.iconName");
     expect(app).not.toContain("exclamationmark.triangle.fill");
@@ -60,13 +63,19 @@ describe("native explicit permission contract", () => {
 
     expect(model).toContain("settings.claudeLimitsEnabled");
     expect(model).toContain("settings.notificationsEnabled");
-    expect(onboarding).toContain("Launch at login");
+    const startup = await readFile("Sources/BurnBar/StartupOptions.swift", "utf8");
+    expect(onboarding).toContain("StartupOptions()");
+    expect(settings).toContain("StartupOptions()");
+    expect(startup).toContain("Launch at login");
+    expect(startup).toContain("SMAppService.openSystemSettingsLoginItems()");
+    expect(startup).toContain("updates.select($0)");
+    expect(onboarding).toContain("settings.startupSetupReviewed = true");
     expect(onboarding).toContain("Enable notifications");
     expect(onboarding).toContain("Enable Claude limits");
     expect(onboarding).toContain("Codex limits are read locally");
-    expect(onboarding).toContain('HStack(spacing: 8) {\n                BurnFlame');
-    expect(onboarding).toContain('LazyVGrid(columns: [GridItem(.adaptive(minimum: 120)');
-    expect(onboarding).toContain('alignment: .leading, spacing: 8) {\n                ForEach(tools');
+    expect(onboarding).toContain("model.setNotificationsEnabled($0)");
+    expect(onboarding).toContain("model.setClaudeLimitsEnabled(enabled)");
+    expect(onboarding).toContain("model.setLeaderboardSyncEnabled($0)");
     expect(settings).toContain("Claude limits access");
     expect(settings).toContain("Notification permission");
   });
@@ -116,7 +125,7 @@ describe("local app bundle data integrity", () => {
     expect(island).not.toContain('label: "Tightest"');
     expect(island).not.toContain('detail: "usage limit"');
     expect(island).toContain('label: "Last 7 days"');
-    expect(island).toContain('label: "Streak"');
+    expect(island).toContain('sectionLabel("Streak")');
     expect(island).toContain("model.streakDays");
     expect(island).toContain('return "start today"');
     expect(island).toContain('return "active days"');
@@ -162,7 +171,7 @@ describe("local app bundle data integrity", () => {
       readFile("project.yml", "utf8"),
       readFile("Sources/BurnBar/IslandSurfaceView.swift", "utf8"),
     ]);
-    expect(project).toContain("../web/src/app/apple-icon.png");
+    expect(project).toContain("Resources/apple-icon.png");
     expect(island).toContain("BurnBarBrandIcon.image");
     expect(island).not.toContain("Image(nsImage: NSApplication.shared.applicationIconImage)");
   });

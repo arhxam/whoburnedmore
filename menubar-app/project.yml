@@ -33,7 +33,7 @@ targets:
     platform: macOS
     sources:
       - path: Sources/BurnBar
-      - path: ../web/src/app/apple-icon.png
+      - path: Resources/apple-icon.png
         buildPhase: resources
     dependencies:
       - target: BurnBarCore
@@ -45,8 +45,8 @@ targets:
         CFBundleIdentifier: com.whoburnedmore.burnbar
         CFBundleName: whoburnedmore
         CFBundleDisplayName: whoburnedmore
-        CFBundleShortVersionString: "0.8.3"
-        CFBundleVersion: "8003"
+        CFBundleShortVersionString: "0.8.6"
+        CFBundleVersion: "8006"
         CFBundleIconFile: "AppIcon"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
@@ -69,8 +69,8 @@ targets:
         ENABLE_HARDENED_RUNTIME: "YES"
         # Keep these aligned with the explicit Info.plist. Sparkle and notarization
         # validate both values at release time.
-        MARKETING_VERSION: "0.8.3"
-        CURRENT_PROJECT_VERSION: "8003"
+        MARKETING_VERSION: "0.8.6"
+        CURRENT_PROJECT_VERSION: "8006"
 
   BurnBarCoreTests:
     type: bundle.unit-test

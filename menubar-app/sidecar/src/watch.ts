@@ -139,7 +139,7 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
     try {
       // Publish cap/reset changes before any transcript aggregation awaits.
       refreshLimits();
-      const native = await collectNativeTier(env);
+      const native = await collectNativeTier(env, { firstPaint: lastSummarySignature === null });
       const entries = mergeTiers(native, slow);
       const toolsFound = [...new Set([...native.toolsFound, ...(slow?.toolsFound ?? [])])];
       const summary = summarize(
@@ -314,7 +314,11 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   rl.on("line", (line) => {
     try {
       const cmd = (JSON.parse(line) as { cmd?: string }).cmd;
-      if (cmd === "refresh") void refreshSlow();
+      if (cmd === "refresh") {
+        refreshLimits(true);
+        void collectAndEmit();
+        void refreshSlow();
+      }
       else if (cmd === "quit") shutdown();
     } catch {
       /* ignore garbage on stdin */

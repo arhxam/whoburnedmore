@@ -5,14 +5,25 @@ across your AI coding tools — Claude Code, Codex, Cursor (and Grok Bot), Cline
 and the ccusage long tail — with an optional [whoburnedmore](https://whoburnedmore.com)
 leaderboard context. Standalone-first: fully useful signed-out and offline.
 
-Spec: `docs/superpowers/specs/2026-08-02-burnbar-design.md` ·
-Plan: `docs/superpowers/plans/2026-08-02-burnbar-impl.md`
+## Dashboard
+
+Click the flame in the menu bar or hover below the camera and click the revealed
+value. The dashboard shows local token totals and estimated API cost. Switch
+the 14-day chart between tokens and cost. Hover to inspect a day or click to
+pin it. The streak is bounded by this history, so a full chart shows 14+.
+
+Limits show the most used window for each provider. Expand a row for other
+windows and credits. The dashboard shows percentage used. Codex percentage
+slots in the menu bar follow Codex’s percentage remaining convention.
+Settings → Dashboard controls sections and the first provider. Settings →
+Providers filters rows, while totals and top models cover all tools.
+Leaderboard visibility is independent of sync consent.
 
 ## Architecture
 
 Two processes, one privacy rule — nothing sensitive crosses a boundary:
 
-- **whoburnedmore for macOS** (Swift/SwiftUI `MenuBarExtra`, macOS 14+): UI, notifications,
+- **whoburnedmore for macOS** (SwiftUI in AppKit status items and panels, macOS 14+): UI, notifications,
   the Claude limits fetch (Keychain "Claude Code-credentials" → Anthropic's OAuth
   usage endpoint; the token lives in memory for one request, is never written
   anywhere, and is never refreshed — rotating it would break `claude`'s login),
@@ -67,19 +78,33 @@ token is configured), `watch` (stream), `version`.
 ## Build
 
 Requires: Xcode 15+, [bun](https://bun.sh), [xcodegen](https://github.com/yonaskolb/XcodeGen),
-pnpm workspace installed (`pnpm install` at repo root).
+Node.js 22+ and npm. Install both platform binaries for the universal bundle.
 
 ```bash
-cd apps/menubar
+npm install --no-package-lock
+cd menubar-app
+npm install --force --no-package-lock  # install both x64 and arm64 ccusage packages
 bash scripts/build-app.sh      # sidecar + xcodebuild + assemble + Developer ID sign
 bash scripts/make-dmg.sh       # dist/whoburnedmore.dmg + compatibility alias
 open dist/BurnBar.app
 ```
 
-whoburnedmore uses Sparkle 2 for updates. It checks once per day by default, asks
-before installing, and exposes automatic-install plus **Check for Updates…**
-controls in General Settings. See `docs/runbooks/burnbar-release.md` for the
-signed appcast and release procedure.
+The first-run window and **Settings → General** offer **Launch at login** using
+macOS Login Items. If approval is pending, open Login Items from that screen
+and allow whoburnedmore. Existing users can review setup from the dashboard
+or dismiss the invitation. No login item is added without a user action.
+
+Sparkle 2 checks daily and asks before installing by default (**Ask first**).
+**Automatic** downloads updates in the background for installation on quit.
+**Manual** disables scheduling. **Check for Updates…** works in all three modes.
+Sparkle stores these preferences across upgrades.
+
+Run `bash scripts/release.sh "$PWD/release-notes/0.8.6.md"` with a configured
+Apple notary profile (`BURNBAR_NOTARY_PROFILE`) or App Store Connect CLI
+profile (`BURNBAR_ASC_PROFILE`) and the existing Sparkle signing account. Validate the
+signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.6
+--build 8006 --notes release-notes/0.8.6.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
+start the CLI’s npm publishing workflow. Stable latest-download links stay the same.
 
 The internal Xcode target, module, executable, bundle identifier, environment
 variables, and on-disk paths retain `BurnBar`/`burnbar` for compatibility with
@@ -106,7 +131,8 @@ Appcast release notes follow the same rule: `whoburnedmore.md` is primary and
 ## Tests
 
 ```bash
-npx vitest run --root sidecar        # protocol, summarize, codex limits,
+npx tsc --noEmit
+npm test                            # release scripts, protocol, summarize, codex limits,
                                      # forecast/thresholds, real-binary watch integration
 bash scripts/run-swift-tests.sh      # BurnBarCore: formatters, meter states, decoders
 ```
@@ -140,10 +166,8 @@ come from local session files and need no additional permission.
 
 **The whoburnedmore interconnect (all optional):**
 1. *Already a CLI user?* whoburnedmore reads `~/.config/whoburnedmore/config.json` —
-   the same file `npx whoburnedmore` writes — and the leaderboard context lights
-   up with today's live top burners and the people around your daily rank. If
-   you have not burned yet today, it shows the daily top five. Zero setup.
-2. *New user?* Settings → Account → Connect runs the device flow against the
+   the same file `npx whoburnedmore` writes — and shows your signed-in state. Enable leaderboard sync to fetch your daily rank and nearby entries.
+2. *New user?* Settings → Account → Connect and enable sync runs the device flow against the
    real API (`POST /v1/auth/device` → browser approval → token polled), then
    writes the SAME config.json the CLI uses — app and CLI stay interchangeable,
    one sign-in for both.
@@ -153,8 +177,7 @@ come from local session files and need no additional permission.
    upserts, so app + CLI coexisting is safe). Being *listed publicly* still
    follows the site's privacy gate: signed in AND ≥1 social handle on your
    profile; until then your data is private to you.
-4. *Offline/site down:* only the leaderboard context greys out; limits, burn, forecasts
-   and notifications are fully local and keep working.
+4. *Offline/site down:* the dashboard offers a retry. Local usage and Codex limits continue working. Claude and Cursor limits require their providers to be reachable.
 
 "Tokens this session" counts burn observed while whoburnedmore is running within the
 current 5-hour window (it can't see tokens burned while it wasn't running).

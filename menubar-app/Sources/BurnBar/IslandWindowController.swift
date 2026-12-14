@@ -326,9 +326,9 @@ final class IslandWindowController: NSObject {
     }
 
     private func refreshScreenGeometry() {
-        guard NSScreen.screens.contains(activeScreen) else {
-            activeScreen = Self.screenUnderPointer() ?? NSScreen.main ?? NSScreen.screens[0]
-            return refreshScreenGeometry()
+        if !NSScreen.screens.contains(activeScreen) {
+            guard let replacement = Self.screenUnderPointer() ?? NSScreen.screens.first else { return }
+            activeScreen = replacement
         }
         updateLayout(for: activeScreen)
     }

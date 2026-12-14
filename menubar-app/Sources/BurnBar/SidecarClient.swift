@@ -49,6 +49,12 @@ final class SidecarClient {
     }
 
     func requestRefresh() {
+        if process == nil {
+            restartTask?.cancel()
+            restartTask = nil
+            launch()
+            return
+        }
         try? stdinPipe?.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"refresh\"}\n".utf8))
     }
 
@@ -56,6 +62,7 @@ final class SidecarClient {
         guard !stopped, process == nil else { return }
         guard let bin = Self.sidecarURL(), FileManager.default.isExecutableFile(atPath: bin.path) else {
             log.error("sidecar binary missing")
+            scheduleRestart()
             return
         }
         let p = Process()
@@ -122,6 +129,7 @@ final class SidecarClient {
 
     private func scheduleRestart() {
         guard !stopped, restartTask == nil else { return }
+        onEvent?(.status(collecting: false, lastFullCollectAt: nil, error: "Collector unavailable"))
         log.warning("sidecar exited — restarting in \(self.restartDelay, format: .fixed(precision: 0))s")
         let delay = restartDelay
         restartDelay = min(delay * 2, 60)

@@ -17,7 +17,7 @@
  * `collectAll()`'s orchestration for a one-shot manual command; entries +
  * sessions are the meaningful board-moving fields.
  */
-import type { SubmitPayload, SubmitResponse } from "../../../src/shared.js";
+import type { DailyUsageEntry, SubmitPayload, SubmitResponse } from "../../../src/shared.js";
 import { join } from "node:path";
 
 import {
@@ -43,9 +43,11 @@ import {
   collectNativeTier,
   collectSlowTier,
   mergeTiers,
+  type NativeTier,
+  type SlowTier,
 } from "./collector.js";
 
-const SIDECAR_CLI_VERSION = "burnbar-0.8.3";
+const SIDECAR_CLI_VERSION = "burnbar-0.8.6";
 
 function syncConfig(env: NodeJS.ProcessEnv) {
   return loadConfig(env.WHOBURNEDMORE_CONFIG_DIR);
@@ -58,6 +60,25 @@ function tokensOf(e: {
   cacheReadTokens: number;
 }): number {
   return e.inputTokens + e.outputTokens + e.cacheCreationTokens + e.cacheReadTokens;
+}
+
+/**
+ * A Claude scan that ran out of time read only some transcripts. Its day totals
+ * are then too low, and the server would store them over the true numbers
+ * (recent days are rewritten by each sync). Send no Claude rows instead: the
+ * server keeps what it has, and the next sync (with more of the parse cache
+ * warm) finishes. A scan flagged only because some files were unreadable is
+ * complete apart from those files, so it is still sent, as the CLI does.
+ */
+export function withholdIncompleteClaude(
+  entries: DailyUsageEntry[],
+  native: Pick<NativeTier, "claude">,
+  slow: Pick<SlowTier, "succeededSources"> | null,
+): DailyUsageEntry[] {
+  const claude = native.claude;
+  const incomplete = claude.timedOut === true && !claude.permissionDenied;
+  if (!incomplete || slow?.succeededSources.has("claude")) return entries;
+  return entries.filter((e) => e.tool !== "claude");
 }
 
 /** Collect + assemble the exact payload a real submit would send. Shared by
@@ -80,7 +101,11 @@ export async function buildSyncPayload(
   // newer than a throttled fast-cache hit. Watch mode does not set this option:
   // there the latest filesystem-triggered native result must beat retained slow
   // state from an earlier timer cycle.
-  const mergedEntries = mergeTiers(native, slow, { preferSlowCodex: true });
+  const mergedEntries = withholdIncompleteClaude(
+    mergeTiers(native, slow, { preferSlowCodex: true }),
+    native,
+    slow,
+  );
   const entries = sanitizeDailyEntries(mergedEntries);
   const cappedEntries = capByTokens(entries, 20000, tokensOf);
 

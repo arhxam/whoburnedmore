@@ -32,7 +32,7 @@ final class BurnBarApplicationDelegate: NSObject, NSApplicationDelegate {
 
         let env = ProcessInfo.processInfo.environment
         if env["BURNBAR_CHECK_FOR_UPDATES_ON_LAUNCH"] == "1" {
-            DispatchQueue.main.async { updates.checkForUpdates() }
+            updates.checkForUpdates()
         }
         let requestedScreen: NSScreen? = {
             switch env["BURNBAR_ISLAND_SCREEN"] {

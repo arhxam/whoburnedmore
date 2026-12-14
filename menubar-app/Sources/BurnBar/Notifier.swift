@@ -9,8 +9,10 @@ import os
 final class Notifier {
     private let log = Logger(subsystem: "com.whoburnedmore.burnbar", category: "notify")
 
-    func requestPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    func requestPermission(completion: @escaping @MainActor (Bool) -> Void) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            Task { @MainActor in completion(granted) }
+        }
     }
 
     /// `isCritical` is whether this alert is at (or above) the user's configured

@@ -4,10 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CCU_VERSION=$(node -p "require('./node_modules/ccusage/package.json').version")
 CCU_ARCH="arm64"
 [[ "$(uname -m)" == "x86_64" ]] && CCU_ARCH="x64"
-CCU_DEFAULT="../../node_modules/.pnpm/@ccusage+ccusage-darwin-${CCU_ARCH}@${CCU_VERSION}/node_modules/@ccusage/ccusage-darwin-${CCU_ARCH}/bin/ccusage"
+CCU_DEFAULT="node_modules/@ccusage/ccusage-darwin-${CCU_ARCH}/bin/ccusage"
 export BURNBAR_CCUSAGE="${BURNBAR_CCUSAGE:-$CCU_DEFAULT}"
 CCU_TEMP=""
 if [[ ! -x "$BURNBAR_CCUSAGE" ]]; then

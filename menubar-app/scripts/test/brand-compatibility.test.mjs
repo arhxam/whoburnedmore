@@ -102,7 +102,7 @@ test("feeds new installs the primary DMG while retaining the old asset", async (
   assert.match(generate, /dist\/whoburnedmore\.md/);
   assert.match(generate, /dist\/BurnBar\.md/);
   assert.match(generate, /cmp -s dist\/whoburnedmore\.md dist\/BurnBar\.md/);
-  assert.match(metadata, /releases\/download\/v\$\{project\.marketingVersion\}\/whoburnedmore\.dmg/);
+  assert.match(metadata, /releases\/download\/macos-v\$\{project\.marketingVersion\}\/whoburnedmore\.dmg/);
   assert.match(publish, /dist\/whoburnedmore\.dmg/);
   assert.match(publish, /dist\/BurnBar\.dmg/);
   assert.match(publish, /cmp -s "\$PUBLISHED_DMG" "\$PUBLISHED_COMPAT_DMG"/);
