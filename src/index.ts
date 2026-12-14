@@ -144,7 +144,7 @@ function startProgress(): { onProgress: ProgressFn; stop: () => void } {
     // Stage labels are no longer surfaced (the narration is friendlier); we only
     // consume the done/total fraction to drive the bar.
     onProgress: (done, total) => {
-      target = total > 0 ? done / total : 0;
+      target = total > 0 ? Math.max(0, Math.min(1, done / total)) : 0;
     },
     stop: () => {
       clearInterval(timer);
