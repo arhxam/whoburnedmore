@@ -126,17 +126,23 @@ public struct BoundedNDJSONFramer {
     public mutating func append(_ chunk: Data) throws -> [String] {
         pending.append(chunk)
         var lines: [String] = []
-        while let newline = pending.firstIndex(of: UInt8(ascii: "\n")) {
-            let length = pending.distance(from: pending.startIndex, to: newline)
+        // Slice every complete frame first and drop the consumed prefix once.
+        // Removing each line from the front separately copied the remaining
+        // buffer per line (quadratic for a large snapshot burst).
+        var start = pending.startIndex
+        while let newline = pending[start...].firstIndex(of: UInt8(ascii: "\n")) {
+            let length = pending.distance(from: start, to: newline)
             guard length <= maxFrameBytes else {
                 pending.removeAll(keepingCapacity: false)
                 throw FramingError.frameTooLarge
             }
-            let lineData = pending[pending.startIndex..<newline]
-            pending.removeSubrange(pending.startIndex...newline)
-            if let line = String(data: Data(lineData), encoding: .utf8) {
+            if let line = String(data: pending[start..<newline], encoding: .utf8) {
                 lines.append(line)
             }
+            start = pending.index(after: newline)
+        }
+        if start != pending.startIndex {
+            pending = pending.subdata(in: start..<pending.endIndex)
         }
         guard pending.count <= maxFrameBytes else {
             pending.removeAll(keepingCapacity: false)

@@ -30,7 +30,9 @@ final class StatusItemController: NSObject {
         guard let button = statusItem.button else { return }
         button.target = self
         button.action = #selector(toggleIsland)
-        button.sendAction(on: [.leftMouseUp])
+        // Open on press like system menu bar extras; waiting for mouse-up added
+        // the whole click duration to the perceived latency.
+        button.sendAction(on: [.leftMouseDown])
         button.toolTip = "Open whoburnedmore"
 
         hostingView.translatesAutoresizingMaskIntoConstraints = false

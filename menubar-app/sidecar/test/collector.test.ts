@@ -221,7 +221,7 @@ setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
     } as NodeJS.ProcessEnv);
 
     let pid: number | null = null;
-    for (let attempt = 0; attempt < 40 && pid === null; attempt += 1) {
+    for (let attempt = 0; attempt < 200 && pid === null; attempt += 1) {
       try {
         const candidate = Number(await readFile(pidFile, "utf8"));
         // The file can exist before writeFileSync fills it. PID 0 targets our

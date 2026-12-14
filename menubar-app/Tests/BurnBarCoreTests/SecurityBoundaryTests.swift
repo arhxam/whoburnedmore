@@ -111,6 +111,14 @@ final class SecurityBoundaryTests: XCTestCase {
         XCTAssertEqual(framer.pendingByteCount, 0)
     }
 
+    func testNDJSONFramerKeepsTheTrailingPartialFrame() throws {
+        var framer = BoundedNDJSONFramer(maxFrameBytes: 64)
+        XCTAssertEqual(try framer.append(Data("a\n\nb\nc".utf8)), ["a", "", "b"])
+        XCTAssertEqual(framer.pendingByteCount, 1)
+        XCTAssertEqual(try framer.append(Data("d\n".utf8)), ["cd"])
+        XCTAssertEqual(framer.pendingByteCount, 0)
+    }
+
     func testNDJSONFramerRejectsAnUnterminatedOversizedFrameAndRecovers() throws {
         var framer = BoundedNDJSONFramer(maxFrameBytes: 16)
         XCTAssertThrowsError(try framer.append(Data(repeating: 0x61, count: 17)))

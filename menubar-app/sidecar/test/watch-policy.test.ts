@@ -31,6 +31,7 @@ describe("watch scheduling policy", () => {
     expect(watchIntervals({} as NodeJS.ProcessEnv)).toEqual(DEFAULT_WATCH_INTERVALS);
     expect(DEFAULT_WATCH_INTERVALS).toEqual({
       debounceMs: 1_500,
+      minCollectGapMs: 5_000,
       slowMs: 300_000,
       watchRescanMs: 60_000,
       nativePollMs: 30_000,
@@ -88,5 +89,17 @@ describe("watch scheduling policy", () => {
     expect(stableSummarySignature(summary("a", 10))).not.toBe(
       stableSummarySignature(summary("a", 11)),
     );
+  });
+});
+
+describe("watch event relevance", () => {
+  it("ignores database and log writes under a fallback provider root", async () => {
+    const { isRelevantPath } = await import("../src/watch.js");
+    const targets = ["/h/.codex/sessions", "/h/.codex/archived_sessions"];
+    expect(isRelevantPath("/h/.codex/logs_2.sqlite-wal", targets)).toBe(false);
+    expect(isRelevantPath("/h/.codex/sessions/2026/12/14/rollout.jsonl", targets)).toBe(true);
+    expect(isRelevantPath("/h/.codex/archived_sessions", targets)).toBe(true);
+    expect(isRelevantPath("/h/.codex", targets)).toBe(true);
+    expect(isRelevantPath("/h/.codex/sessions-old/x.jsonl", targets)).toBe(false);
   });
 });

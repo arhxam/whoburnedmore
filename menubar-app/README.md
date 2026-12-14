@@ -40,11 +40,19 @@ Real-time: the sidecar `watch` command puts `fs.watch` (FSEvents) recursively on
 every tool's log root, coalesces bursts for 1.5s from their first event,
 re-collects the native tier (warm cache = sub-second), and emits only changed
 snapshots. A 30-second native safety poll covers missed FSEvents. Codex-limit
-events refresh independently within 250ms; a cached 5-second fallback advances
+events refresh independently within 1 s; a cached 5-second fallback advances
 reset boundaries without repeatedly traversing or reparsing the session tree.
 New provider roots are discovered every 60 seconds, and the ccusage/Cursor tier
 refreshes every 5 minutes.
-Caches live in `~/.config/burnbar`, isolated from the CLI's launchd sync.
+Caches live in `~/.config/burnbar`, isolated from the CLI's launchd sync. The watch
+sidecar keeps parsed caches in memory and writes them at most once a minute
+and at shutdown. It runs at utility QoS (parser children inherit it), starts at
+most one event-driven collect every 5 seconds, reuses the Claude aggregate
+when no Claude transcript changed, and reruns the archive-wide
+Codex parser at most once a minute. Live leaderboard syncs are answered by the
+watch sidecar itself (`{"cmd":"sync"}` on stdin → `syncResult`), reusing the
+native tier the UI already shows; a one-shot `sync` process is only the
+fallback.
 
 Unchanged Claude/Codex transcript metadata reuses aggregate results instead of
 launching another parser or loading the complete parse cache. Fast/slow Codex
@@ -99,11 +107,11 @@ Sparkle 2 checks daily and asks before installing by default (**Ask first**).
 **Manual** disables scheduling. **Check for Updates…** works in all three modes.
 Sparkle stores these preferences across upgrades.
 
-Run `bash scripts/release.sh "$PWD/release-notes/0.8.6.md"` with a configured
+Run `bash scripts/release.sh "$PWD/release-notes/0.8.7.md"` with a configured
 Apple notary profile (`BURNBAR_NOTARY_PROFILE`) or App Store Connect CLI
 profile (`BURNBAR_ASC_PROFILE`) and the existing Sparkle signing account. Validate the
-signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.6
---build 8006 --notes release-notes/0.8.6.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
+signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.7
+--build 8007 --notes release-notes/0.8.7.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
 start the CLI’s npm publishing workflow. Stable latest-download links stay the same.
 
 The internal Xcode target, module, executable, bundle identifier, environment

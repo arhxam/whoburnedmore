@@ -521,3 +521,45 @@ describe("readFilesWithCache streamOversizedOnly", () => {
     }
   });
 });
+
+describe("resident parse caches (BurnBar watch sidecar)", () => {
+  it("keeps the cache in memory, rereads only changed files, and writes on flush", async () => {
+    const { enableResidentCaches, flushResidentCaches, resetResidentCachesForTests } = await import(
+      "../src/native/file-cache.js"
+    );
+    const dir = await mkdtemp(join(tmpdir(), "wbm-resident-"));
+    const cachePath = join(dir, "cache.json");
+    const a = join(dir, "a.txt");
+    const b = join(dir, "b.txt");
+    await writeFile(a, "1");
+    await writeFile(b, "2");
+    const parsed: string[] = [];
+    const read = () =>
+      readFilesWithCache<string>({
+        files: [a, b],
+        cachePath,
+        version: 1,
+        parseFile: (content, path) => {
+          parsed.push(path);
+          return [content];
+        },
+        deadline: Date.now() + 60_000,
+      });
+    enableResidentCaches({ flushIntervalMs: 3_600_000 });
+    try {
+      expect((await read()).itemsByFile).toEqual([["1"], ["2"]]);
+      await expect(stat(cachePath)).rejects.toThrow();
+      await writeFile(b, "22");
+      await utimes(b, new Date(), new Date(Date.now() + 5_000));
+      expect((await read()).itemsByFile).toEqual([["1"], ["22"]]);
+      expect(parsed).toEqual([a, b, b]);
+      await expect(stat(cachePath)).rejects.toThrow();
+      flushResidentCaches();
+      const disk = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(disk.files[b].items).toEqual(["22"]);
+    } finally {
+      resetResidentCachesForTests();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

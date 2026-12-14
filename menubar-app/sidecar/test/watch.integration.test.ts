@@ -214,6 +214,7 @@ setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
       BURNBAR_CACHE_DIR: join(root, "cache"),
       BURNBAR_CCUSAGE: "", // no long tail in the fixture world
       BURNBAR_DEBOUNCE_MS: "300",
+      BURNBAR_MIN_COLLECT_GAP_MS: "100",
       HOME: root, // keep vscode/continue readers away from the real machine
     };
     child = spawn(BIN, ["watch"], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -273,6 +274,7 @@ setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
       BURNBAR_CACHE_DIR: join(liveRoot, "cache"),
       BURNBAR_CCUSAGE: "",
       BURNBAR_DEBOUNCE_MS: "300",
+      BURNBAR_MIN_COLLECT_GAP_MS: "100",
       BURNBAR_SLOW_INTERVAL_MS: "600000",
       BURNBAR_WATCH_RESCAN_MS: "600000",
       BURNBAR_NATIVE_POLL_MS: "600000",
@@ -441,6 +443,7 @@ else process.stdout.write(JSON.stringify(empty));
       BURNBAR_CACHE_DIR: join(lateRoot, "cache"),
       BURNBAR_CCUSAGE: parser,
       BURNBAR_DEBOUNCE_MS: "100",
+      BURNBAR_MIN_COLLECT_GAP_MS: "100",
       BURNBAR_SLOW_INTERVAL_MS: "600000",
       BURNBAR_WATCH_RESCAN_MS: "600000",
       BURNBAR_NATIVE_POLL_MS: "100",
@@ -611,6 +614,58 @@ else process.stdout.write(JSON.stringify(empty));
     await stopChild(child);
     child = null;
     rmSync(limitRoot, { recursive: true, force: true });
+  });
+
+  it("answers an in-process sync request and keeps the parse cache in memory until shutdown", { timeout: 60_000 }, async () => {
+    await stopChild(child);
+    child = null;
+    const syncRoot = mkdtempSync(join(tmpdir(), "bb-watch-sync-"));
+    const projectDir = join(syncRoot, "claude", "projects", "proj");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, "session.jsonl"), claudeLine("req_sync", 1000));
+    const cacheDir = join(syncRoot, "cache");
+    const env = {
+      ...process.env,
+      CLAUDE_CONFIG_DIR: join(syncRoot, "claude"),
+      CODEX_HOME: join(syncRoot, "missing-codex"),
+      BURNBAR_CACHE_DIR: cacheDir,
+      BURNBAR_CCUSAGE: "",
+      BURNBAR_SLOW_INTERVAL_MS: "600000",
+      BURNBAR_WATCH_RESCAN_MS: "600000",
+      BURNBAR_NATIVE_POLL_MS: "600000",
+      WHOBURNEDMORE_CONFIG_DIR: join(syncRoot, "no-config"),
+      WHOBURNEDMORE_PRICING_OFFLINE: "1",
+      HOME: syncRoot,
+    };
+    child = spawn(BIN, ["watch"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    const events: Event[] = [];
+    let buffer = "";
+    child.stdout!.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const ev = parseEvent(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+        if (ev) events.push(ev);
+      }
+    });
+    await waitFor(() => events.some((e) => e.type === "snapshot"), 30_000, "initial snapshot");
+    // Resident mode: the collect above must not have written the cache file yet.
+    expect(() => readFileSync(join(cacheDir, "native-cache-claude.json"))).toThrow();
+
+    child.stdin!.write(JSON.stringify({ cmd: "sync", id: "s1", nativeOnly: true }) + "\n");
+    await waitFor(() => events.some((e) => e.type === "syncResult"), 30_000, "sync result");
+    const result = events.find((e) => e.type === "syncResult") as Extract<Event, { type: "syncResult" }>;
+    expect(result.id).toBe("s1");
+    expect(result.code).toBe(3);
+    expect(JSON.parse(result.output)).toEqual({ error: "not-connected" });
+
+    child.stdin!.write(JSON.stringify({ cmd: "quit" }) + "\n");
+    await new Promise<void>((resolve) => child!.once("exit", () => resolve()));
+    child = null;
+    const flushed = JSON.parse(readFileSync(join(cacheDir, "native-cache-claude.json"), "utf8"));
+    expect(Object.keys(flushed.files)).toHaveLength(1);
+    rmSync(syncRoot, { recursive: true, force: true });
   });
 });
 

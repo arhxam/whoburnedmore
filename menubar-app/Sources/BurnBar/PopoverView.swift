@@ -207,11 +207,12 @@ struct ProviderDetail: View {
 /// provider has not emitted a new usage payload. SwiftUI suspends this periodic
 /// timeline with the view, so it costs nothing while the menu is closed.
 struct LiveResetCountdown: View {
+    @Environment(\.countdownsPaused) private var paused
     let reset: Date
     var prefix = ""
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        TimelineView(CountdownSchedule(reset: reset, paused: paused)) { context in
             Text("\(prefix)\(Formatters.countdown(to: reset, from: context.date))")
                 .monospacedDigit()
                 .lineLimit(1)
@@ -597,6 +598,47 @@ struct FooterZone: View {
                 Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
                     .buttonStyle(.plain).help("Quit whoburnedmore")
             }
+        }
+    }
+}
+
+private struct CountdownsPausedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// True while the view is mounted in a hidden panel.
+    var countdownsPaused: Bool {
+        get { self[CountdownsPausedKey.self] }
+        set { self[CountdownsPausedKey.self] = newValue }
+    }
+}
+
+/// Ticks only when the visible text can change: every second in the final two
+/// minutes, otherwise on the minute boundaries of `Formatters.countdown`.
+/// Paused, it renders once and stops (a hidden panel does no timer work).
+struct CountdownSchedule: TimelineSchedule {
+    let reset: Date
+    let paused: Bool
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
+        var next: Date? = startDate
+        let reset = reset
+        let paused = paused
+        return AnyIterator {
+            guard let current = next else { return nil }
+            let remaining = reset.timeIntervalSince(current)
+            if paused || remaining <= 0 {
+                next = nil
+            } else if remaining <= 120 {
+                next = current.addingTimeInterval(1)
+            } else {
+                // countdown() rounds to whole seconds, then floors to minutes:
+                // the text changes when `remaining` falls below 60k - 0.5.
+                let untilChange = (remaining + 0.5).truncatingRemainder(dividingBy: 60)
+                next = current.addingTimeInterval(untilChange > 0.05 ? untilChange + 0.01 : 60)
+            }
+            return current
         }
     }
 }

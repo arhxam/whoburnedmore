@@ -121,6 +121,8 @@ public enum SidecarEvent: Equatable, Sendable {
     case alert(kind: String, provider: String, level: Int?, percent: Double)
     case status(collecting: Bool, lastFullCollectAt: String?, error: String?)
     case heartbeat(ts: String)
+    /// Reply to an in-process `sync` request (same output as the one-shot command).
+    case syncResult(id: String, code: Int, output: String)
     case unknown
 
     public static func parse(line: String) -> SidecarEvent? {
@@ -140,6 +142,9 @@ public enum SidecarEvent: Equatable, Sendable {
             let lastFullCollectAt: String?
             let error: String?
             let ts: String?
+            let id: String?
+            let code: Int?
+            let output: String?
         }
         guard let p = try? JSONDecoder().decode(Probe.self, from: data) else { return nil }
         switch p.type {
@@ -151,6 +156,9 @@ public enum SidecarEvent: Equatable, Sendable {
             return .alert(kind: kind, provider: provider, level: p.level, percent: percent)
         case "status": return .status(collecting: p.collecting ?? false, lastFullCollectAt: p.lastFullCollectAt, error: p.error)
         case "heartbeat": return .heartbeat(ts: p.ts ?? "")
+        case "syncResult":
+            guard let id = p.id, let code = p.code else { return .unknown }
+            return .syncResult(id: id, code: code, output: p.output ?? "")
         default: return .unknown
         }
     }

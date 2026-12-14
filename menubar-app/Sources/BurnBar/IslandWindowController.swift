@@ -1,5 +1,6 @@
 import AppKit
 import BurnBarCore
+import Combine
 import QuartzCore
 import SwiftUI
 
@@ -18,6 +19,7 @@ final class IslandWindowController: NSObject {
     private var screenObserver: NSObjectProtocol?
     private var hideRevealWorkItem: DispatchWorkItem?
     private var primaryButtonWasDown = false
+    private var prewarmObservation: AnyCancellable?
 
     init?(model: AppModel, settings: SettingsStore, screen: NSScreen?) {
         guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return nil }
@@ -41,10 +43,39 @@ final class IslandWindowController: NSObject {
         )
         super.init()
 
-        configure(compactPanel)
-        configure(expandedPanel)
+        configure(compactPanel, showing: .revealed)
+        configure(expandedPanel, showing: .expanded)
         installEventMonitors()
         installScreenObserver()
+
+        // Render the dashboard once off-screen at launch and again when the
+        // first usage snapshot lands, so the first click shows a finished
+        // window instead of paying for window and view construction.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.prewarm() }
+        prewarmObservation = model.$summary
+            .compactMap { $0 }
+            .first()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.prewarm() }
+            }
+    }
+
+    /// Draw the hidden dashboard panel once at zero alpha. Window backing
+    /// store, SwiftUI view graph and layout are then ready before any click.
+    private func prewarm() {
+        guard presentation.state != .expanded else { return }
+        let panel = expandedPanel
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.orderFrontRegardless()
+        panel.contentView?.layoutSubtreeIfNeeded()
+        panel.displayIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            if self.presentation.state != .expanded { panel.orderOut(nil) }
+            panel.alphaValue = 1
+        }
     }
 
     /// Idle means no notch window at all. The status item remains present and a
@@ -100,6 +131,7 @@ final class IslandWindowController: NSObject {
         if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
         if let localKeyMonitor { NSEvent.removeMonitor(localKeyMonitor) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        prewarmObservation = nil
         compactPanel.close()
         expandedPanel.close()
     }
@@ -107,7 +139,7 @@ final class IslandWindowController: NSObject {
     /// Each endpoint owns a fixed-size panel. NSHostingView never negotiates a
     /// live NSWindow resize, eliminating the recursive AppKit layout crash and
     /// the snap-back that previously made the dashboard appear not to open.
-    private func configure(_ panel: IslandPanel) {
+    private func configure(_ panel: IslandPanel, showing state: IslandPresentationState) {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -128,7 +160,8 @@ final class IslandWindowController: NSObject {
             presentation: presentation,
             model: model,
             settings: settings,
-            onToggle: { [weak self] in self?.toggle() }
+            onToggle: { [weak self] in self?.toggle() },
+            fixedState: state
         )
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = []
@@ -148,9 +181,7 @@ final class IslandWindowController: NSObject {
         guard next != presentation.state else { return }
 
         hideRevealWorkItem?.cancel()
-        withAnimation {
-            presentation.state = next
-        }
+        presentation.state = next
         refreshPointerTimer()
 
         switch next {
@@ -161,13 +192,16 @@ final class IslandWindowController: NSObject {
         case .revealed:
             expandedPanel.orderOut(nil)
             compactPanel.ignoresMouseEvents = false
+            compactPanel.alphaValue = 1
             compactPanel.orderFrontRegardless()
+            fadeIn(compactPanel)
         case .expanded:
             compactPanel.orderOut(nil)
+            expandedPanel.alphaValue = 1
             expandedPanel.ignoresMouseEvents = false
             expandedPanel.orderFrontRegardless()
             animateExpansion()
-            Task { await model.refreshRemote() }
+            model.refreshRemoteIfStale()
         }
     }
 
@@ -175,14 +209,26 @@ final class IslandWindowController: NSObject {
     /// negotiation) while its layer grows down from the camera footprint.
     /// Reduce Motion skips displacement and leaves only SwiftUI's near-instant
     /// state change.
+    private func fadeIn(_ panel: NSPanel) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let layer = panel.contentView?.layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        fade.duration = 0.12
+        layer.add(fade, forKey: "burnbar-reveal")
+    }
+
     private func animateExpansion() {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               let layer = expandedPanel.contentView?.layer else { return }
 
+        // Start from a large fraction of the final size: the content is legible
+        // from the first frame instead of growing out of a sliver.
         let compact = presentation.layout.compactFrame.size
         let expanded = presentation.layout.expandedFrame.size
-        let scaleX = max(0.01, compact.width / expanded.width)
-        let scaleY = max(0.01, compact.height / expanded.height)
+        let scaleX = min(1, max(0.86, compact.width / expanded.width))
+        let scaleY = min(1, max(0.7, compact.height / expanded.height))
         let collapsed = CATransform3DMakeScale(scaleX, scaleY, 1)
 
         let frame = layer.frame
@@ -196,13 +242,13 @@ final class IslandWindowController: NSObject {
         transform.toValue = NSValue(caTransform3D: CATransform3DIdentity)
 
         let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.82
+        opacity.fromValue = 0.6
         opacity.toValue = 1
 
         let group = CAAnimationGroup()
         group.animations = [transform, opacity]
-        group.duration = 0.32
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.duration = 0.16
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
         layer.add(group, forKey: "burnbar-expand")
     }
 
