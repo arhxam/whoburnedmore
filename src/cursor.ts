@@ -258,6 +258,17 @@ function dropBoundaryDay(events: CursorEvent[]): CursorEvent[] {
   return events.filter((e) => dayOf(e) !== boundary);
 }
 
+/** Zero-token events can be filtered out before the preview is built.
+ * Require explicit counts for matching events before reporting zero. */
+export function grokBotReportStatus(events: CursorEvent[]): "zero" | "read" {
+  const bot = events.filter(e => typeof e.model === "string" && cursorEventTool(e.model) === "grokbot" &&
+    sanitizeMachineLabel(e.model, "model", 128) === e.model && localUsageDate(Number(e.timestamp)));
+  const zero = bot.length > 0 && bot.every(({ tokenUsage: t }) =>
+    t?.inputTokens === 0 && t.outputTokens === 0 && t.cacheWriteTokens === 0 && t.cacheReadTokens === 0
+  );
+  return zero ? "zero" : "read";
+}
+
 /**
  * Best-effort Cursor collection: locate the local token, call the dashboard
  * API, fold into entries + blocks. Returns empty on any failure.
@@ -266,7 +277,9 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
   entries: DailyUsageEntry[];
   blocks: BlockEntry[];
   found: boolean;
+  grokBotReport: "unavailable" | "read" | "zero";
 }> {
+  let grokBotReport: "unavailable" | "read" | "zero" = "unavailable";
   try {
     const db = cursorDbPath();
     const token = db ? readCursorToken(db) : null;
@@ -277,7 +290,8 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
     if (cookie && !opts?.offline) {
       const events = await fetchCursorEvents(cookie);
       const { entries, blocks } = mapCursorEvents(events);
-      if (entries.length > 0) return { entries, blocks, found: true };
+      grokBotReport = grokBotReportStatus(events);
+      if (entries.length > 0) return { entries, blocks, found: true, grokBotReport };
     }
   } catch {
     // Primary path failed (Cursor not installed/signed in, or the dashboard
@@ -290,10 +304,10 @@ export async function collectCursor(opts?: { offline?: boolean }): Promise<{
   // always runs `--offline`, so it never contacts Cursor or anyone else.
   try {
     const entries = await collectCursorViaTokscale();
-    if (entries.length > 0) return { entries, blocks: [], found: true };
+    if (entries.length > 0) return { entries, blocks: [], found: true, grokBotReport };
   } catch {
     /* tokscale missing or no data — give up quietly */
   }
 
-  return { entries: [], blocks: [], found: false };
+  return { entries: [], blocks: [], found: false, grokBotReport };
 }

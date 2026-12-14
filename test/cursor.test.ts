@@ -2,10 +2,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cursorCookie, fetchCursorEvents, mapCursorEvents, readCursorToken } from "../src/cursor.js";
+import { cursorCookie, fetchCursorEvents, grokBotReportStatus, mapCursorEvents, readCursorToken } from "../src/cursor.js";
 
 // Shape captured from POST cursor.com/api/dashboard/get-filtered-usage-events.
 describe("mapCursorEvents", () => {
+  it("distinguishes explicit Grok Bot zeros from missing counters and unrelated events", () => {
+    const event = { timestamp: "1781012410601", model: "grok-bot-default",
+      tokenUsage: { inputTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0 } };
+    expect(mapCursorEvents([event]).entries).toEqual([]);
+    expect(grokBotReportStatus([event])).toBe("zero");
+    expect(grokBotReportStatus([])).toBe("read");
+    expect(grokBotReportStatus([{ ...event, model: "grok-4.7" }])).toBe("read");
+    expect(grokBotReportStatus([{ ...event, tokenUsage: { totalCents: 4 } }])).toBe("read");
+    expect(grokBotReportStatus([event, { ...event, tokenUsage: { cacheReadTokens: 3 } }])).toBe("read");
+  });
+
   const events = [
     {
       timestamp: "1781012410601",

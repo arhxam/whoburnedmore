@@ -10,6 +10,7 @@ import {
   type DriftState,
 } from "./autosync.js";
 import { loadConfig } from "./config.js";
+import type { CollectResult } from "./collect.js";
 import { isNewerVersion, readLatestVersionCacheSync, updateNoticeLines } from "./version-check.js";
 
 export interface StatusInput {
@@ -18,6 +19,7 @@ export interface StatusInput {
   drift: DriftState;
   intervalMinutes: number;
   lastSyncAt: number | null;
+  lastSyncFailedAt?: number;
   now: number;
   nodePath: string;
   /** Stable (survives `brew upgrade node`) vs a version-pinned Cellar path. */
@@ -81,7 +83,10 @@ export function buildStatusReport(s: StatusInput): string[] {
   }
 
   const staleAfterMs = s.intervalMinutes * 2 * 60 * 1000;
-  if (s.lastSyncAt === null) {
+  if (s.lastSyncFailedAt !== undefined && (s.lastSyncAt === null || s.lastSyncFailedAt > s.lastSyncAt)) {
+    lines.push(`  ⚠ Last upload failed ${ago(s.now - s.lastSyncFailedAt)}. Check the sync log below.`);
+    lines.push(`  • Last successful upload: ${s.lastSyncAt === null ? "never recorded" : ago(s.now - s.lastSyncAt)}`);
+  } else if (s.lastSyncAt === null) {
     lines.push("  • Last sync: never recorded");
     lines.push("  ⚠ STALE: no successful sync recorded yet — run `npx whoburnedmore`");
   } else {
@@ -92,10 +97,11 @@ export function buildStatusReport(s: StatusInput): string[] {
         `  ⚠ STALE: last sync was over ${syncIntervalLabel(s.intervalMinutes * 2)} ago — your dashboard may be behind. Run \`npx whoburnedmore\`.`,
       );
     } else {
-      lines.push("  ✓ Fresh — your dashboard is up to date.");
+      lines.push("  ✓ Fresh — this machine uploaded usage recently.");
     }
   }
 
+  lines.push("  • Check which sources are included with `npx whoburnedmore --dry-run`.");
   lines.push(`  • Node: ${s.nodePath}`);
   if (!s.nodePathStable) {
     lines.push(
@@ -104,6 +110,28 @@ export function buildStatusReport(s: StatusInput): string[] {
   }
   lines.push(`  • Log: ${s.logPath}`);
   return lines;
+}
+
+/** Use the final preview for inclusion and the original reports for explicit zeros. */
+export function sourceCoverageLines(
+  result: Pick<CollectResult, "entries" | "toolsFound" | "codexReport" | "grokBotReport">,
+): string[] {
+  function describe(tool: string, name: string, missing: string): string {
+    if (result.entries.some(e => e.tool === tool)) return `${name} usage included.`;
+    const report = tool === "codex" ? result.codexReport : result.grokBotReport;
+    if (report === "zero") return `${name} reports 0 tokens. No rows to upload.`;
+    return result.toolsFound.includes(tool) ? `${name} rows were omitted from the preview.` : missing;
+  }
+  return [
+    "  Source coverage for this preview",
+    "  • ChatGPT and OpenAI dot activity that exists only in the cloud is unsupported.",
+    "  • " + describe("codex", "Codex CLI", result.codexReport === "unavailable"
+      ? "Codex CLI reader failed. Local usage is unknown."
+      : "No Codex CLI rows found. Check sessions and archived_sessions under CODEX_HOME (default ~/.codex)."),
+    "  • " + describe("grokbot", "Grok Bot", result.grokBotReport !== "unavailable"
+      ? "No Grok Bot rows found in the Cursor report. Grok Build is separate."
+      : "Grok Bot usage unknown. Cursor report unavailable. Check your Cursor sign-in."),
+  ];
 }
 
 /** Gather real status inputs from this machine and build the report. */
@@ -117,6 +145,7 @@ export function agentStatusReport(now: number = Date.now()): string[] {
     drift: autoSyncDrift(),
     intervalMinutes: SYNC_INTERVAL_MINUTES,
     lastSyncAt: typeof cfg?.lastSyncAt === "number" ? cfg.lastSyncAt : null,
+    lastSyncFailedAt: cfg?.lastSyncFailedAt,
     now,
     nodePath,
     nodePathStable: !nodePath.includes("/Cellar/"),

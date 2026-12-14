@@ -78,6 +78,19 @@ isn't readable locally yet. If it's listed but empty, run the CLI on the machine
 use that agent. If the numbers are right locally but your page is stale, run
 `npx whoburnedmore status` to check background sync.
 
+For missing Codex or Grok Bot usage, `--dry-run` prints coverage on stderr alongside
+the payload preview on stdout. A missing row alone leaves the amount unknown. The
+CLI reports zero tokens only when the source explicitly supplies zero counts.
+Codex reads local sessions under `CODEX_HOME`. ChatGPT and OpenAI dot activity that exists only in the cloud
+has no import path. Grok Bot uses the Cursor account that meters it, separately
+from Grok Build. A dry run can contact Cursor and fetch pricing, but never submits
+usage to WhoBurnedMore.
+
+`status` and `doctor` report upload health separately. A recent success tells you
+when this machine uploaded usage, without guaranteeing every source was included.
+If a later upload fails, the CLI records the failure time locally and shows a
+warning until the next successful upload.
+
 ## Commands
 
 ```

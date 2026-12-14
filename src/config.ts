@@ -28,6 +28,8 @@ export interface CliConfig {
    *  reporting — a truer signal than the log file's mtime, which moves on any
    *  write (including errors). */
   lastSyncAt?: number;
+  /** Local time of a failed upload since the last success. No error details. */
+  lastSyncFailedAt?: number;
   /** Epoch ms after the one-time launch-open desktop notification was delivered. */
   launchNotificationDeliveredAt?: number;
   /** Epoch ms when this machine's device key got a definitive bind answer from
@@ -74,6 +76,8 @@ export function loadConfig(dir: string = defaultConfigDir()): CliConfig | null {
     if (typeof parsed.handle === "string") config.handle = parsed.handle;
     if (typeof parsed.lastSyncAt === "number" && Number.isFinite(parsed.lastSyncAt))
       config.lastSyncAt = parsed.lastSyncAt;
+    if (typeof parsed.lastSyncFailedAt === "number" && Number.isFinite(parsed.lastSyncFailedAt))
+      config.lastSyncFailedAt = parsed.lastSyncFailedAt;
     if (
       typeof parsed.launchNotificationDeliveredAt === "number" &&
       Number.isFinite(parsed.launchNotificationDeliveredAt)
@@ -131,7 +135,13 @@ export function recordSync(
   when: number = Date.now(),
 ): void {
   const config = loadConfig(dir) ?? {};
+  delete config.lastSyncFailedAt;
   saveConfig(dir, { ...config, lastSyncAt: when });
+}
+
+export function recordSyncFailure(dir: string = defaultConfigDir(), when = Date.now()): void {
+  const config = loadConfig(dir);
+  if (config) saveConfig(dir, { ...config, lastSyncFailedAt: when });
 }
 
 /** Stamp that the server gave a definitive answer to this machine's device-key
