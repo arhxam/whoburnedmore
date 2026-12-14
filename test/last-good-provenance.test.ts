@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentStat, DailyUsageEntry } from "../src/shared.js";
@@ -8,6 +8,7 @@ import {
   loadProvenanceStore,
   provenanceStorePath,
   reconcileProvenance,
+  reconcileAndSaveProvenance,
   saveProvenanceStore,
   type ProvenanceStore,
 } from "../src/provenance-store.js";
@@ -138,6 +139,45 @@ describe("reconcileProvenance — agent rollup", () => {
 });
 
 describe("provenance store — disk round-trip", () => {
+  it("reads the previous writer's fingerprints and agent after waiting for the lock", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-prov-"));
+    const path = join(dir, "provenance.json");
+    try {
+      await writeFile(`${path}.lock`, "busy");
+      const entries = [
+        entry({ date: "2026-07-18", tool: "claude", requestCount: 20 }),
+        entry({ date: "2026-07-18", tool: "codex", requestCount: 50 }),
+      ];
+      // The first exclusive create runs synchronously, before the retry delay.
+      const pending = reconcileAndSaveProvenance(path, entries, agent(), false);
+      const full = agent({ messageCount: 3, totalTokens: 900 });
+      saveProvenanceStore(path, { v: 1, req: { [KEY]: 100 }, agent: full });
+      await rm(`${path}.lock`);
+      const result = await pending;
+      expect(result.entries[0].requestCount).toBe(100);
+      expect(result.agent).toEqual(full);
+      expect(loadProvenanceStore(path)?.req).toEqual({ [KEY]: 100, "2026-07-18|codex": 50 });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers a stale lock regardless of its contents and allows a full scan to decrease", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-prov-"));
+    const path = join(dir, "provenance.json");
+    try {
+      saveProvenanceStore(path, { v: 1, req: { [KEY]: 100 } });
+      await writeFile(`${path}.lock`, "malformed");
+      const stale = new Date(Date.now() - 31_000);
+      await utimes(`${path}.lock`, stale, stale);
+      await reconcileAndSaveProvenance(path, [entry({ date: "2026-07-18", tool: "claude", requestCount: 40 })], agent(), true);
+      expect(loadProvenanceStore(path)?.req[KEY]).toBe(40);
+      await expect(stat(`${path}.lock`)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("saves and loads, honoring WHOBURNEDMORE_CONFIG_DIR, and ignores corrupt files", async () => {
     const dir = await mkdtemp(join(tmpdir(), "wbm-prov-"));
     try {

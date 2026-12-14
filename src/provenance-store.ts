@@ -17,7 +17,10 @@
  * Conservative + back-compat: with nothing stored it is a no-op, and it never
  * inflates a day beyond what a real scan actually observed.
  */
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AgentStat, DailyUsageEntry } from "./shared.js";
 import { defaultConfigDir } from "./config.js";
 import { readTextFileSyncCapped, writePrivateFileAtomic } from "./safe-local-file.js";
@@ -87,6 +90,49 @@ export function saveProvenanceStore(path: string, store: ProvenanceStore): void 
     writePrivateFileAtomic(path, JSON.stringify(store), MAX_PROVENANCE_STORE_BYTES);
   } catch {
     // Best-effort: the run still submits correct data without the store.
+  }
+}
+
+/** Keep overlapping local syncs from replacing each other's last-good values.
+ * Only the synchronous read/reconcile/write holds the lock. A crashed writer's
+ * file expires after 30s, regardless of its contents or PID reuse. */
+export async function reconcileAndSaveProvenance(
+  path: string,
+  entries: DailyUsageEntry[],
+  agent: AgentStat,
+  complete: boolean,
+): Promise<ReturnType<typeof reconcileProvenance>> {
+  const reconcile = () => reconcileProvenance(entries, agent, complete, loadProvenanceStore(path));
+  const lock = `${path}.lock`;
+  const owner = randomUUID();
+  const ownsLock = () => readTextFileSyncCapped(lock, 64) === owner;
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 50) throw error;
+        try {
+          const info = lstatSync(lock);
+          if (info.isFile() && Date.now() - info.mtimeMs > 30_000) unlinkSync(lock);
+        } catch { /* another writer may have released it */ }
+        await delay(10);
+      }
+    }
+  } catch {
+    // Busy or unwritable: still return the latest data, never save unlocked.
+    return reconcile();
+  }
+
+  try {
+    const result = reconcile();
+    if (ownsLock()) saveProvenanceStore(path, result.store);
+    return result;
+  } finally {
+    // A suspended writer may have outlived its lease.
+    try { if (ownsLock()) unlinkSync(lock); } catch { /* best effort */ }
   }
 }
 
