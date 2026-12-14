@@ -224,7 +224,7 @@ private struct IslandDashboard: View {
 
     private func overview(_ summary: Summary) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            metricColumn(label: "Today", totals: summary.today)
+            metricColumn(label: "Today (UTC)", totals: summary.today)
             metricColumn(label: "Last 7 days", totals: summary.week)
             if settings.showStreak {
                 VStack(alignment: .trailing, spacing: 3) {
@@ -363,6 +363,8 @@ private struct IslandDashboard: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if showRanks {
+                    Text("Usage and ranks reset at 00:00 UTC worldwide.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ForEach(profile.leaderboardContext) { row in
                         HStack {
                             Text("#\(row.rank)").frame(minWidth: 30, alignment: .leading)
@@ -378,7 +380,7 @@ private struct IslandDashboard: View {
                 }
             }.font(.callout)
         case .noAccount:
-            accountRow(model.signInCleared ? "Sign-in expired" : "Daily leaderboard",
+            accountRow(model.signInCleared ? "Sign-in expired" : "Today’s leaderboard",
                        detail: model.signInCleared ? "Reconnect to resume syncing" : "Connect an account to see your rank")
         case .signedInSyncOff(let handle):
             accountRow(WbmClient.signedInTitle(handle), detail: settings.syncEnabled ? "Checking your rank…" : "Leaderboard sync is off")

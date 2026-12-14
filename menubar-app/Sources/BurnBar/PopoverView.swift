@@ -274,7 +274,7 @@ struct BurnZone: View {
             }
             if let s = model.summary {
                 HStack(alignment: .firstTextBaseline, spacing: 18) {
-                    StatBlock(title: "today", tokens: s.today.totalTokens, cost: s.today.costUSD)
+                    StatBlock(title: "today (UTC)", tokens: s.today.totalTokens, cost: s.today.costUSD)
                     StatBlock(title: "this week", tokens: s.week.totalTokens, cost: s.week.costUSD)
                     if settings.showStreak, model.streakDays > 1 {
                         Spacer(minLength: 8)
@@ -409,6 +409,8 @@ struct WbmZone: View {
         case .ready(let profile):
             if profile.leaderboardContext.isEmpty {
                 WbmRankStrip(profile: profile)
+                Text("Usage and ranks reset at 00:00 UTC worldwide.")
+                    .font(.caption2).foregroundStyle(.secondary)
             } else {
                 LeaderboardContext(profile: profile)
             }
@@ -428,7 +430,7 @@ private struct WbmRankStrip: View {
                 Text("@\(profile.handle)").font(.callout.weight(.medium))
                 Spacer()
                 if let daily = profile.dailyRank {
-                    Text("today #\(daily)").font(.callout.monospacedDigit().weight(.semibold))
+                    Text("UTC rank #\(daily)").font(.callout.monospacedDigit().weight(.semibold))
                 } else {
                     Text("not ranked today").font(.caption).foregroundStyle(.secondary)
                 }
@@ -487,20 +489,12 @@ private struct LeaderboardContext: View {
                     if let dailyRank = profile.leaderboardContext.first(where: {
                         $0.handle.caseInsensitiveCompare(profile.handle) == .orderedSame
                     })?.rank {
-                        Text("· today #\(dailyRank)")
+                        Text("· UTC rank #\(dailyRank)")
                     } else {
                         Text("· not ranked today")
                     }
                     Spacer()
-                    if let local = model.summary?.today.totalTokens,
-                       let synced = profile.leaderboardContext.first(where: {
-                           $0.handle.caseInsensitiveCompare(profile.handle) == .orderedSame
-                       })?.todayTokens,
-                       local != synced {
-                        Text("local \(Formatters.compactTokens(local)) · synced \(Formatters.compactTokens(synced))")
-                    } else {
-                        Text("daily tokens")
-                    }
+                    Text("Resets at 00:00 UTC")
                 }
                 .font(.caption2)
                 .foregroundStyle(.tertiary)

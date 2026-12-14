@@ -1,8 +1,4 @@
-/**
- * Turn deduped daily entries into the popover's view model. Day bucketing uses
- * the LOCAL calendar day (en-CA → YYYY-MM-DD), matching the CLI readers that
- * produced the entries' date strings in the first place.
- */
+import { utcDay, UtcUsage } from "./utc-usage.js";
 import type { DailyUsageEntry, SessionEntry } from "../../../src/shared.js";
 import { sanitizeMachineLabel } from "../../../src/wire-sanitize.js";
 
@@ -13,18 +9,6 @@ import type {
   Summary,
   ToolBreakdown,
 } from "./protocol.js";
-
-export function localDay(d: Date = new Date()): string {
-  // Same local YYYY-MM-DD as toLocaleDateString("en-CA"), without building an
-  // Intl formatter per call (milliseconds each in bun, on every collect).
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${month}-${day}`;
-}
-
-function entryTokens(e: DailyUsageEntry): number {
-  return e.inputTokens + e.outputTokens + e.cacheCreationTokens + e.cacheReadTokens;
-}
 
 function sessionTokens(s: SessionEntry): number {
   return s.inputTokens + s.outputTokens + s.cacheCreationTokens + s.cacheReadTokens;
@@ -46,13 +30,13 @@ export function sessionName(s: SessionEntry, names?: Map<string, string>): strin
   return (clean.length > 24 ? clean.slice(0, 24) : clean) || "session";
 }
 
-/** The last `n` local days ending today, ascending. */
+/** The last `n` UTC days ending today, ascending. */
 export function lastDays(n: number, now: Date = new Date()): string[] {
   const out: string[] = [];
   for (let i = n - 1; i >= 0; i--) {
     const d = new Date(now);
-    d.setDate(d.getDate() - i);
-    out.push(localDay(d));
+    d.setUTCDate(d.getUTCDate() - i);
+    out.push(utcDay(d));
   }
   return out;
 }
@@ -64,8 +48,9 @@ export function summarize(
   now: Date = new Date(),
   sessions: SessionEntry[] = [],
   sessionNames?: Map<string, string>,
+  clock = new UtcUsage(),
 ): Summary {
-  const today = localDay(now);
+  const today = utcDay(now);
   const window14 = lastDays(14, now);
   const window7 = new Set(lastDays(7, now));
   const set14 = new Set(window14);
@@ -81,8 +66,8 @@ export function summarize(
   const tool14 = new Map<string, ToolBreakdown>();
   const modelToday = new Map<string, number>();
 
-  for (const e of entries) {
-    const tokens = entryTokens(e);
+  for (const e of clock.portions(entries, now)) {
+    const tokens = e.tokens;
     const tool = sanitizeMachineLabel(e.tool, "agent", 64);
     const model = sanitizeMachineLabel(e.model, "model", 128);
     if (tokens <= 0 && e.costUSD <= 0) continue;
@@ -115,7 +100,7 @@ export function summarize(
     rows.map((r) => ({ ...r, costUSD: Number(r.costUSD.toFixed(2)) }));
 
   const sessionsToday: SessionSummary[] = sessions
-    .filter((s) => localDay(new Date(s.lastActivity)) === today)
+    .filter((s) => utcDay(new Date(s.lastActivity)) === today)
     .sort((a, b) => sessionTokens(b) - sessionTokens(a))
     .slice(0, 5)
     .map((s) => ({
