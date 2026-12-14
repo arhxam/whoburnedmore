@@ -74,6 +74,56 @@ describe("large Claude transcripts", () => {
   });
 });
 
+describe("oversized usage-free lines", () => {
+  it("skips an oversized tool-result line and keeps counting the file (usage read and verify agree)", async () => {
+    const { dir, project, env } = await corpus();
+    try {
+      const session = join(project, "session.jsonl");
+      // A Read of a large PDF stores the base64 on one user line, far over the cap.
+      const huge = JSON.stringify({ type: "user", message: { role: "user", content: [
+        { type: "tool_result", tool_use_id: "t1", content: "A".repeat(4096) },
+      ] } });
+      await writeFile(session, [usage("first", 20), huge, usage("second", 30)].join("\n") + "\n");
+      const result = await collectClaudeNative(env, { maxLineBytes: 1024 });
+      expect(result.found).toBe(true);
+      expect(result.timedOut).toBeUndefined();
+      expect(result.entries[0]).toMatchObject({ outputTokens: 50, requestCount: 2 });
+      const verify = await collectClaudeRequests(env, { maxFileBytes: 1024 });
+      expect(verify.found).toBe(true);
+      expect(verify.requests).toHaveLength(2);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("still fails the file when the oversized line may be an assistant (usage) record", async () => {
+    const { dir, project, env } = await corpus();
+    try {
+      const session = join(project, "session.jsonl");
+      const hugeAssistant = JSON.stringify({ message: { id: "m", role: "assistant", content: "B".repeat(4096),
+        usage: { input_tokens: 1, output_tokens: 1 } } });
+      await writeFile(session, [usage("first", 20), hugeAssistant].join("\n") + "\n");
+      const result = await collectClaudeNative(env, { maxLineBytes: 1024 });
+      expect(result).toMatchObject({ found: false, entries: [], timedOut: true });
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("resyncs at the next newline when the skipped line spans several reads", async () => {
+    const { dir, project } = await corpus();
+    try {
+      const file = join(project, "big.jsonl");
+      const huge = JSON.stringify({ message: { role: "user", content: "C".repeat(200 * 1024) } });
+      await writeFile(file, `{"a":1}\n${huge}\n{"b":2}`);
+      const lines: string[] = [];
+      const read = await readJsonlStream(file, (l) => lines.push(l), {
+        deadline: Date.now() + 5_000,
+        maxLineBytes: 1024,
+        skipOversizedLine: (head) => head.includes('"role":"user"'),
+      });
+      expect(read).toEqual({ ok: true });
+      expect(lines).toEqual(['{"a":1}', '{"b":2}']);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe("bounded JSONL streaming", () => {
   it("preserves UTF-8 across chunks, CRLF, empty lines, and an unterminated final line", async () => {
     const { dir, project } = await corpus();

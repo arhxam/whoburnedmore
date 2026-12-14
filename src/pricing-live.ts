@@ -26,6 +26,12 @@ import { readTextFileCapped } from "./native/file-cache.js";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Hard cap on the fetch — pricing must never make a run feel slow. */
 const FETCH_TIMEOUT_MS = 5_000;
+/**
+ * After a failed fetch, wait this long before trying again. Without it an
+ * offline machine with a stale cache spends up to FETCH_TIMEOUT_MS on every
+ * 15-minute background tick.
+ */
+const RETRY_AFTER_FAILURE_MS = 60 * 60 * 1000;
 const MAX_PRICING_BYTES = 32 * 1024 * 1024;
 
 export type PricingSource = "live" | "cache" | "baked";
@@ -37,6 +43,31 @@ interface CacheFile {
 
 export function pricingCachePath(dir = defaultConfigDir()): string {
   return join(dir, "pricing-cache.json");
+}
+
+/** Sibling file holding the time of the last failed fetch. */
+function failedAttemptPath(cachePath: string): string {
+  return `${cachePath}.failed-at`;
+}
+
+async function recentlyFailed(cachePath: string, now: number): Promise<boolean> {
+  try {
+    const read = await readTextFileCapped(failedAttemptPath(cachePath), { maxBytes: 64 });
+    if (!read.ok) return false;
+    const at = Number(read.content.trim());
+    return Number.isFinite(at) && at <= now && now - at < RETRY_AFTER_FAILURE_MS;
+  } catch {
+    return false;
+  }
+}
+
+async function recordFailedAttempt(cachePath: string, now: number): Promise<void> {
+  try {
+    await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 });
+    await writeFile(failedAttemptPath(cachePath), String(now), { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // best-effort: worst case the next run tries the network again
+  }
 }
 
 async function readCache(path: string): Promise<CacheFile | null> {
@@ -92,8 +123,13 @@ export async function loadLivePricing(
     return "cache";
   }
 
-  const live = await fetchLiveTable(env.WHOBURNEDMORE_PRICING_URL ?? LITELLM_PRICING_URL);
+  let live: Record<string, PriceRow> | null = null;
+  if (!(await recentlyFailed(path, now()))) {
+    live = await fetchLiveTable(env.WHOBURNEDMORE_PRICING_URL ?? LITELLM_PRICING_URL);
+    if (!live) await recordFailedAttempt(path, now());
+  }
   if (live) {
+    await unlink(failedAttemptPath(path)).catch(() => undefined);
     setLivePricing(live);
     try {
       const dir = dirname(path);

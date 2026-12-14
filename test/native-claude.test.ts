@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -276,6 +276,22 @@ describe("resolveClaudeProjectDirs", () => {
       CLAUDE_CONFIG_DIR: "/a/one, /b/two",
     } as NodeJS.ProcessEnv);
     expect(dirs).toEqual([join("/a/one", "projects"), join("/b/two", "projects")]);
+  });
+
+  it.skipIf(process.platform === "win32")("scans a symlinked or repeated root only once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-claude-roots-"));
+    try {
+      const real = join(dir, "claude");
+      await mkdir(join(real, "projects"), { recursive: true });
+      const link = join(dir, "config-claude");
+      await symlink(real, link);
+      const dirs = resolveClaudeProjectDirs({
+        CLAUDE_CONFIG_DIR: `${real},${link},${real}`,
+      } as NodeJS.ProcessEnv);
+      expect(dirs).toEqual([join(real, "projects")]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

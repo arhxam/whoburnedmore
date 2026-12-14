@@ -245,6 +245,9 @@ describe("collectDevinNative", () => {
     const res = await collectDevinNative({ roots: [root], cachePath: cache, now: () => NOW });
     expect(res.entries[0]).toMatchObject({ outputTokens: 2, requestCount: 1 });
     expect(res.permissionDenied).toHaveLength(1);
+    // Partial scan: never authoritative, but the readable rows are still sent.
+    expect(res.timedOut).toBe(true);
+    expect(selectDevinEntries(res, []).native).toEqual(res.entries);
   });
 });
 
