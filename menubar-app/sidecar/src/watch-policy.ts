@@ -7,7 +7,7 @@ function envInterval(env: NodeJS.ProcessEnv, name: string, fallback: number): nu
 
 export const DEFAULT_WATCH_INTERVALS = {
   debounceMs: 1_500,
-  minCollectGapMs: 3_000,
+  minCollectGapMs: 5_000,
   slowMs: 5 * 60_000,
   watchRescanMs: 60_000,
   nativePollMs: 30_000,

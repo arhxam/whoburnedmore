@@ -24,7 +24,8 @@ describe("native daily leaderboard contract", () => {
     expect(model).toContain("await self?.refreshRemote()");
     expect(app).toContain("IslandWindowController(");
     expect(island).toContain("case .expanded:");
-    expect(island).toContain("Task { await model.refreshRemote() }");
+    expect(island).toContain("model.refreshRemoteIfStale()");
+    expect(model).toContain("func refreshRemoteIfStale(");
     const islandSurface = await readFile("Sources/BurnBar/IslandSurfaceView.swift", "utf8");
     expect(islandSurface).toContain('sectionLabel("Today’s leaderboard")');
     expect(islandSurface).toContain("profile.leaderboardContext");
@@ -105,7 +106,8 @@ describe("native leaderboard sync contract", () => {
     expect(syncLoop.indexOf("Task.sleep")).toBeLessThan(syncLoop.indexOf("maybeSync"));
     expect(model).toContain("Task { await syncLeaderboardNow() }");
     expect(model).toContain("private var activeSyncProcess: Process?");
-    expect(model).toContain("guard activeSyncProcess === p else { return }");
+    expect(model).toContain("guard generation == syncGeneration else { return }");
+    expect(model).toContain("await sidecar.requestSync(nativeOnly: nativeOnly)");
     const stopMethod = model.slice(model.indexOf("func stop()"), model.indexOf("// MARK: refresh paths"));
     expect(stopMethod).toContain("activeSyncProcess?.terminate()");
     expect(popover).toContain('Text("Sync now")');

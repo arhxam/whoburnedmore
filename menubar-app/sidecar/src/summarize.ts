@@ -15,7 +15,11 @@ import type {
 } from "./protocol.js";
 
 export function localDay(d: Date = new Date()): string {
-  return d.toLocaleDateString("en-CA");
+  // Same local YYYY-MM-DD as toLocaleDateString("en-CA"), without building an
+  // Intl formatter per call (milliseconds each in bun, on every collect).
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${month}-${day}`;
 }
 
 function entryTokens(e: DailyUsageEntry): number {

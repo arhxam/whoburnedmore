@@ -21,6 +21,9 @@ final class BurnBarApplicationDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: StatusItemController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Writing a command to a sidecar that just exited must fail the write,
+        // not kill the app with SIGPIPE.
+        signal(SIGPIPE, SIG_IGN)
         // Start update scheduling independently from window/screen setup. An
         // unavailable display must never prevent BurnBar from staying current.
         let updates = UpdateController.shared

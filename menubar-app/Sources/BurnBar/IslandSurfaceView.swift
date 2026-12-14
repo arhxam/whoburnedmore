@@ -23,9 +23,17 @@ struct IslandSurfaceView: View {
     @ObservedObject var settings: SettingsStore
     let onToggle: () -> Void
     var renderStatic = false
+    /// Live panels each render ONE state permanently. The dashboard panel keeps
+    /// its view tree built and laid out while hidden, so a click only has to
+    /// order the window in instead of constructing the whole dashboard first.
+    /// nil (screenshots) follows `presentation.state`.
+    var fixedState: IslandPresentationState?
 
-    private var expanded: Bool { presentation.state == .expanded }
-    private var revealed: Bool { presentation.state == .revealed }
+    private var displayState: IslandPresentationState { fixedState ?? presentation.state }
+    private var expanded: Bool { displayState == .expanded }
+    private var revealed: Bool { displayState == .revealed }
+    /// A permanently mounted dashboard must not tick its countdowns while hidden.
+    private var hidden: Bool { fixedState != nil && presentation.state != fixedState }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -43,14 +51,17 @@ struct IslandSurfaceView: View {
         }
         .environmentObject(model)
         .environmentObject(settings)
+        .environment(\.countdownsPaused, hidden)
         .environment(\.colorScheme, .dark)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .accessibilityLabel(expanded ? "whoburnedmore dashboard" : "whoburnedmore hover value")
         .animation(
-            accessibilityReduceMotion
-                ? .linear(duration: 0.01)
-                : .spring(response: 0.34, dampingFraction: 0.86),
+            fixedState != nil
+                ? nil
+                : (accessibilityReduceMotion
+                    ? .linear(duration: 0.01)
+                    : .spring(response: 0.34, dampingFraction: 0.86)),
             value: presentation.state
         )
     }

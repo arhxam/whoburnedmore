@@ -14,7 +14,7 @@
  */
 import { execFile, type ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { homedir, setPriority } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { DailyUsageEntry, SessionEntry } from "../../../src/shared.js";
@@ -104,7 +104,14 @@ export interface NativeTier {
 
 export async function collectNativeTier(
   env: NodeJS.ProcessEnv = process.env,
-  options: { firstPaint?: boolean } = {},
+  options: {
+    firstPaint?: boolean;
+    /** Watch mode knows whether a Claude transcript event arrived since the
+     *  last collect. `false` reuses the last aggregate without any disk I/O;
+     *  `true` skips the metadata fingerprint (it is known to have changed) and
+     *  rereads directly. Omitted: fingerprint as before. */
+    claudeChanged?: boolean;
+  } = {},
 ): Promise<NativeTier> {
   const cacheDir = burnbarCacheDir(env);
   const pricingKey = JSON.stringify([cacheDir, env.WHOBURNEDMORE_PRICING_OFFLINE, env.WHOBURNEDMORE_PRICING_URL]);
@@ -122,7 +129,7 @@ export async function collectNativeTier(
   const cache = (name: string) => join(cacheDir, `native-cache-${name}.json`);
 
   const [claude, fastCodex, cont, ...vscode] = await Promise.all([
-    collectFastClaude(env, cache("claude"), !options.firstPaint).catch(() => EMPTY_NATIVE),
+    collectFastClaude(env, cache("claude"), !options.firstPaint, options.claudeChanged).catch(() => EMPTY_NATIVE),
     collectFastCodex(env),
     collectContinue({ env, cachePath: cache("continue") }).catch(() => EMPTY_NATIVE),
     ...VSCODE_AGENTS.map((a) =>
@@ -151,12 +158,23 @@ export async function collectNativeTier(
   };
 }
 
-async function collectFastClaude(env: NodeJS.ProcessEnv, cachePath: string, cacheAggregate: boolean): Promise<NativeCollectResult> {
+async function collectFastClaude(
+  env: NodeJS.ProcessEnv,
+  cachePath: string,
+  cacheAggregate: boolean,
+  changed?: boolean,
+): Promise<NativeCollectResult> {
   const roots = resolveClaudeProjectDirs(env);
   const key = JSON.stringify([roots, cachePath]);
-  const fingerprint = await transcriptFingerprint(roots);
   const cached = claudeCache.get(key);
-  if (fingerprint !== null && cached?.fingerprint === fingerprint && Date.now() - cached.at < 60 * 60_000) {
+  if (changed === false && cached && Date.now() - cached.at < 10 * 60_000) {
+    return { ...cached.value, filesScanned: 0 };
+  }
+  // A known change makes the fingerprint walk pure overhead: the reader stats
+  // every transcript itself. Cache under an empty fingerprint, which no real
+  // fingerprint matches, so an unhinted caller still verifies.
+  const fingerprint = changed === true ? "" : await transcriptFingerprint(roots);
+  if (fingerprint && cached?.fingerprint === fingerprint && Date.now() - cached.at < 60 * 60_000) {
     return { ...cached.value, filesScanned: 0 };
   }
   const raw = await collectClaudeNative(env, { cachePath });
@@ -245,15 +263,6 @@ async function runCcusageBinary(
         },
       );
       activeCollectorProcesses.add(child);
-      // Parsers are background work. Lower their priority so a long archive
-      // scan never competes with the apps the user is actually using.
-      if (child.pid !== undefined) {
-        try {
-          setPriority(child.pid, 10);
-        } catch {
-          /* best-effort */
-        }
-      }
     });
   } finally {
     const next = parserWaiters.shift();

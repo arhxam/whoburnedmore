@@ -32,6 +32,14 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(SidecarEvent.parse(line: #"{"type":"future-thing"}"#), .unknown)
     }
 
+    func testSyncResultParses() {
+        XCTAssertEqual(
+            SidecarEvent.parse(line: #"{"type":"syncResult","id":"s1","code":3,"output":"{\"error\":\"not-connected\"}"}"#),
+            .syncResult(id: "s1", code: 3, output: #"{"error":"not-connected"}"#)
+        )
+        XCTAssertEqual(SidecarEvent.parse(line: #"{"type":"syncResult","code":0}"#), .unknown)
+    }
+
     func testClaudeUsageDecoding() {
         // Trimmed real response shape from the live endpoint (2026-08-02).
         let json = """

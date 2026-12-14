@@ -55,6 +55,10 @@ final class AppModel: ObservableObject {
     private var digestTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
     private var activeSyncProcess: Process?
+    /// Bumped whenever an in-flight upload is abandoned (sync turned off, quit).
+    private var syncGeneration = 0
+    private var lastRemoteRefreshAt: Date?
+    private var remoteRefreshInFlight = false
     /// Upload at most twice a minute while local totals keep changing. This is
     /// a fixed-window throttle, so a long agent turn cannot defer the website
     /// update until the turn ends.
@@ -370,6 +374,7 @@ final class AppModel: ObservableObject {
         statusTask = nil
         digestTask = nil
         syncTask = nil
+        syncGeneration += 1
         if activeSyncProcess?.isRunning == true { activeSyncProcess?.terminate() }
         activeSyncProcess = nil
         if let wakeObserver {
@@ -423,6 +428,7 @@ final class AppModel: ObservableObject {
             Task { await syncLeaderboardNow() }
             Task { await refreshLeaderboard() }
         } else {
+            syncGeneration += 1
             if activeSyncProcess?.isRunning == true { activeSyncProcess?.terminate() }
             activeSyncProcess = nil
             wbmState = WbmClient.accountStateForDisabledSync()
@@ -447,7 +453,26 @@ final class AppModel: ObservableObject {
         return await claude.fetch()
     }
 
+    /// Opening the dashboard used to start a Keychain read plus two network
+    /// requests every time, and their results re-rendered the panel during its
+    /// opening animation. The 60 s poll keeps these fresh; opening only
+    /// refreshes data that is actually stale, after the panel has settled.
+    func refreshRemoteIfStale(maxAge: TimeInterval = 30) {
+        guard !remoteRefreshInFlight else { return }
+        if let last = lastRemoteRefreshAt, Date().timeIntervalSince(last) < maxAge { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            await self?.refreshRemote()
+        }
+    }
+
     func refreshRemote() async {
+        guard !remoteRefreshInFlight else { return }
+        remoteRefreshInFlight = true
+        defer {
+            remoteRefreshInFlight = false
+            lastRemoteRefreshAt = Date()
+        }
         async let claudeResult = fetchClaudeIfEnabled()
         // Resolve the whoburnedmore rank FIRST so a slow/prompting Claude
         // Keychain read can never block the leaderboard context from rendering.
@@ -611,32 +636,18 @@ final class AppModel: ObservableObject {
             return
         }
         leaderboardSyncState = .syncing
+        let generation = syncGeneration
 
-        let p = Process()
-        p.executableURL = sidecarURL
-        p.arguments = nativeOnly ? ["sync", "--native-only"] : ["sync"]
-        var env = ProcessInfo.processInfo.environment
-        if let ccusage = SidecarClient.ccusageURL() { env["BURNBAR_CCUSAGE"] = ccusage.path }
-        p.environment = env
-        let output = Pipe()
-        p.standardOutput = output
-        p.standardError = output
-
-        let result: (ok: Bool, message: String?) = await withCheckedContinuation { continuation in
-            p.terminationHandler = { finished in
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                continuation.resume(returning: (finished.terminationStatus == 0, text))
-            }
-            activeSyncProcess = p
-            do {
-                try p.run()
-            } catch {
-                continuation.resume(returning: (false, error.localizedDescription))
-            }
+        // Prefer the resident sidecar: it already holds warm parse caches and
+        // the native tier the dashboard shows. A cold process reloads every
+        // cache and reruns the Codex parser across the whole session archive.
+        let result: (ok: Bool, message: String?)
+        if let outcome = await sidecar.requestSync(nativeOnly: nativeOnly) {
+            result = (outcome.code == 0, outcome.output)
+        } else {
+            result = await runSyncProcess(sidecarURL, nativeOnly: nativeOnly)
         }
-        guard activeSyncProcess === p else { return }
-        activeSyncProcess = nil
+        guard generation == syncGeneration else { return }
         guard started else { return }
         guard settings.syncEnabled else {
             leaderboardSyncState = .off
@@ -661,6 +672,35 @@ final class AppModel: ObservableObject {
             leaderboardSyncState = .failed(failure.message)
             log.error("leaderboard sync failed: \(failure.message)")
         }
+    }
+
+    private func runSyncProcess(_ sidecarURL: URL, nativeOnly: Bool) async -> (ok: Bool, message: String?) {
+        let p = Process()
+        p.executableURL = sidecarURL
+        p.arguments = nativeOnly ? ["sync", "--native-only"] : ["sync"]
+        var env = ProcessInfo.processInfo.environment
+        if let ccusage = SidecarClient.ccusageURL() { env["BURNBAR_CCUSAGE"] = ccusage.path }
+        p.environment = env
+        p.qualityOfService = .utility
+        let output = Pipe()
+        p.standardOutput = output
+        p.standardError = output
+
+        let result: (ok: Bool, message: String?) = await withCheckedContinuation { continuation in
+            p.terminationHandler = { finished in
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                continuation.resume(returning: (finished.terminationStatus == 0, text))
+            }
+            activeSyncProcess = p
+            do {
+                try p.run()
+            } catch {
+                continuation.resume(returning: (false, error.localizedDescription))
+            }
+        }
+        if activeSyncProcess === p { activeSyncProcess = nil }
+        return result
     }
 
     private func maybeSync() async {
@@ -699,15 +739,17 @@ final class AppModel: ObservableObject {
         guard let output, !output.isEmpty else { return ("upload failed", false) }
         // `unauthorized` is the sidecar's final failure: refresh already ran,
         // then clearAuth dropped the stored sign-in. `not-connected` means
-        // there was nothing to clear.
-        if output.contains("unauthorized") {
-            return ("sign-in expired", true)
+        // there was nothing to clear. Match the JSON `error` field exactly: a
+        // network error message that merely mentions "unauthorized" must not
+        // sign the user out.
+        struct Failure: Decodable { let error: String? }
+        let code = output.data(using: .utf8).flatMap { try? JSONDecoder().decode(Failure.self, from: $0) }?.error
+        switch code {
+        case "unauthorized": return ("sign-in expired", true)
+        case "not-connected": return ("connect your account", false)
+        case "no-usage": return ("no usage found", false)
+        default: return ("upload failed", false)
         }
-        if output.contains("not-connected") {
-            return ("connect your account", false)
-        }
-        if output.contains("no-usage") { return ("no usage found", false) }
-        return ("upload failed", false)
     }
 
     // MARK: sidecar events
@@ -760,7 +802,7 @@ final class AppModel: ObservableObject {
                 collecting = isCollecting
             }
             if let error { log.warning("sidecar status error: \(error)") }
-        case .hello, .heartbeat, .unknown:
+        case .hello, .heartbeat, .syncResult, .unknown:
             break
         }
     }
