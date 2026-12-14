@@ -939,7 +939,7 @@ async function collectHermesHomes(
  * (`~/.openclaw-autoclaw/agents/<id>/sessions/*.jsonl`). ccusage's OpenClaw
  * reader only looks there when told to, so AutoClaw usage was never counted.
  * Returns the directory to read, or null when there is nothing to do: no
- * AutoClaw install, or the user's own OPENCLAW_DIR already includes it (the
+ * AutoClaw install, or the effective OpenClaw directories already include it (the
  * plain `openclaw` pass reads it then, and a second pass would double count).
  */
 export function autoclawHome(
@@ -952,13 +952,17 @@ export function autoclawHome(
     .split(",")
     .map((d) => d.trim())
     .filter(Boolean);
+  // ccusage defaults to ~/.openclaw only when the list has no usable entries.
+  // An explicit list replaces that default, even if it aliases AutoClaw.
+  if (!configured.length) configured.push(join(home, ".openclaw"));
   let real = dir;
   try {
     real = realpathSync(dir);
   } catch {
     // keep the plain path
   }
-  for (const d of configured) {
+  for (const entry of configured) {
+    const d = entry.startsWith("~/") ? join(home, entry.slice(2)) : entry;
     let r = d;
     try {
       r = realpathSync(d);
