@@ -243,19 +243,29 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   // the Codex parser over the whole session archive. Here they reuse this
   // process's warm caches and the native tier the UI is already showing.
   let syncChain: Promise<unknown> = Promise.resolve();
+  /** Bumped by {"cmd":"cancelSync"} (sync turned off): queued and in-flight
+   * syncs stop before they upload anything. */
+  let syncCancelGeneration = 0;
   const runInProcessSync = (id: string, nativeOnly: boolean) => {
+    const generation = syncCancelGeneration;
     syncChain = syncChain.then(async () => {
       const lines: string[] = [];
       let code = 1;
       try {
         if (currentCollect) await currentCollect;
         if (!lastNative || Date.now() - lastNative.at > 15_000) await collectAndEmit();
+        // collectAndEmit reports its own failures instead of throwing, so a
+        // failed refresh leaves an old tier behind. Never upload one: an hours-
+        // old tier has lower day totals than the CLI may already have sent.
+        // Without a fresh tier, runSync collects from disk itself.
+        const fresh = lastNative && Date.now() - lastNative.at <= 30_000 ? lastNative.tier : undefined;
         code = await runSync({
           env,
           nativeOnly,
-          native: lastNative?.tier,
+          native: fresh,
           proofMaxAgeMs: nativeOnly ? 10 * 60_000 : 0,
           print: (line) => lines.push(line),
+          shouldSubmit: () => generation === syncCancelGeneration,
         });
       } catch (err) {
         lines.push(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
@@ -449,6 +459,9 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
       const cmd = message.cmd;
       if (cmd === "sync" && typeof message.id === "string") {
         runInProcessSync(message.id, message.nativeOnly === true);
+      }
+      else if (cmd === "cancelSync") {
+        syncCancelGeneration += 1;
       }
       else if (cmd === "refresh") {
         refreshLimits(true);
