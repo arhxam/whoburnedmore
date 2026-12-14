@@ -264,12 +264,34 @@ function exactCandidates(model: string): { candidates: string[]; dateless: strin
   const norm = normalizeModelKey(model);
   const candidates = [norm];
   // "claude-opus-4-8-20260901" / "gpt-5.2-2025-12-11" / "gemini-x@20250219"
+  // / "gemini-2.5-pro-preview-05-06" (a month-day snapshot after a word).
   const dateless = norm
     .replace(/[-@]20\d{6}$/, "")
-    .replace(/-20\d{2}-\d{2}-\d{2}$/, "");
+    .replace(/-20\d{2}-\d{2}-\d{2}$/, "")
+    .replace(/(-[a-z][a-z0-9.]*)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/, "$1");
   if (dateless !== norm) candidates.push(dateless);
   if (norm.endsWith("-latest")) candidates.push(norm.slice(0, -"-latest".length));
+  candidates.push(...versionSpellings(dateless));
   return { candidates, dateless };
+}
+
+/** Is the segment after `cut` a minor version ("-4-9": "9" follows "4")? */
+function isMinorVersion(id: string, cut: number): boolean {
+  const VERSION = /^\d{1,2}(?:\.\d+)?$/;
+  if (!VERSION.test(id.slice(cut + 1))) return false;
+  const prev = id.slice(id.lastIndexOf("-", cut - 1) + 1, cut);
+  return VERSION.test(prev);
+}
+
+/**
+ * Other spellings of a trailing "-<major>-<minor>" version: vendors and
+ * LiteLLM write "claude-opus-4-1" and "claude-opus-4.1" for the same model,
+ * and "-4-0" (Anthropic's alias form) is plain "-4".
+ */
+function versionSpellings(id: string): string[] {
+  const m = /^(.*-\d{1,2})-(\d{1,2})$/.exec(id);
+  if (!m) return [];
+  return m[2] === "0" ? [`${m[1]}.0`, m[1]] : [`${m[1]}.${m[2]}`];
 }
 
 function lookupExact(model: string): PriceRow | undefined {
@@ -287,15 +309,24 @@ function resolveModelPriceUncached(model: string, strict: boolean): ModelPrice |
     // Trim trailing "-segment"s (thinking/effort/size variants a vendor tacks
     // on) until a known id emerges; stop before the name loses its identity —
     // never degrade to a single word ("claude-opus-99" must reach the opus
-    // family tier below, not a generic bare-"claude" alias).
+    // family tier below, not a generic bare-"claude" alias). Never trim a
+    // minor version either: an unseen "claude-opus-4-9" is not
+    // "claude-opus-4" (3x the price of the 4.x tier). Only a short number
+    // right after another number counts; snapshots ("-002", "-0324") and
+    // revisions after a word ("-flash-1") still trim.
     let base = dateless;
     for (let i = 0; i < 3 && !row; i++) {
       const cut = base.lastIndexOf("-");
       if (cut < 1) break;
+      if (isMinorVersion(base, cut)) break;
       const next = base.slice(0, cut);
       if (!next.includes("-")) break;
       base = next;
       row = lookup(base);
+      for (const alt of row ? [] : versionSpellings(base)) {
+        row = lookup(alt);
+        if (row) break;
+      }
     }
   }
   if (!row && !strict) row = FALLBACK_TIERS.find((t) => t.match.test(model))?.row;
@@ -317,8 +348,13 @@ function priceTokens(p: ModelPrice, t: PricingTokenCounts): number {
   return usd > 0 ? Math.round(usd * 1e6) / 1e6 : 0;
 }
 
-/** Estimate USD cost for a model + token counts. Unknown models → 0. */
+/**
+ * Estimate USD cost for a model + token counts. Unknown models → 0, and so are
+ * free-named and local-runtime models (isFreeModelId / isLocalModelId): they
+ * have no API bill, even when the family tier or a paid sibling would match.
+ */
 export function estimateCostUSD(model: string, t: PricingTokenCounts): number {
+  if (isFreeModelId(model) || isLocalModelId(model)) return 0;
   const p = resolveModelPrice(model);
   return p ? priceTokens(p, t) : 0;
 }

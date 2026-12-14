@@ -4,6 +4,7 @@ import type { AgentStat, SkillStat, ToolStat } from "./shared.js";
 import { NATIVE_READ_BUDGET_MS, resolveClaudeProjectDirs } from "./native/claude.js";
 import { resolveCodexSessionsDirs } from "./native/codex.js";
 import { nativeCachePath, readFilesWithCache } from "./native/file-cache.js";
+import { readJsonlStream } from "./native/jsonl-stream.js";
 
 // ccusage gives tokens by tool/model, but not which tools/skills/MCP servers you
 // actually invoke, how much runs inside subagents, or how reliable your tools
@@ -29,7 +30,7 @@ const MAX_FILES = 5000;
 export const TIME_BUDGET_MS = NATIVE_READ_BUDGET_MS;
 /** Bump when the per-file attribution parse/rollup shape changes — invalidates
  *  the persistent per-file cache (loadCache drops a mismatched version). */
-export const ATTRIBUTION_CACHE_VERSION = 1;
+export const ATTRIBUTION_CACHE_VERSION = 2;
 const MAX_STATS = 300;
 
 /**
@@ -83,9 +84,27 @@ export interface Accumulator {
   sessionMessages: Map<string, number>;
 }
 
-/** Per-file scratch state (tool_use id -> tool name, for error matching). */
+/**
+ * One API response seen so far in this file. Claude Code writes a response as
+ * several lines (thinking, text, each tool_use), and every line repeats the
+ * response's `usage`. Counting per line multiplied tokens and messages, so lines
+ * sharing a (message.id, requestId) key are folded into one response here.
+ */
+interface ResponseState {
+  /** Tokens credited so far (max usage seen across the response's lines). */
+  tokens: number;
+  sidechain: boolean;
+  /** One entry per distinct tool_use block, with the tokens credited to it. */
+  tools: Array<{ name: string; credited: number }>;
+  toolIds: Set<string>;
+  skill?: string;
+}
+
+/** Per-file scratch state: tool_use id -> tool name (for error matching), and
+ *  the responses seen so far, keyed by (message.id, requestId). */
 export interface FileContext {
   toolNames: Map<string, string>;
+  responses: Map<string, ResponseState>;
 }
 
 export function createAccumulator(): Accumulator {
@@ -104,7 +123,7 @@ export function createAccumulator(): Accumulator {
 }
 
 export function createFileContext(): FileContext {
-  return { toolNames: new Map() };
+  return { toolNames: new Map(), responses: new Map() };
 }
 
 function recordTokens(usage: unknown): number {
@@ -174,6 +193,12 @@ export function processRecord(
   };
 
   const recTokens = recordTokens(r.message?.usage);
+  const isAssistantRecord = r.type === "assistant" || r.message?.role === "assistant";
+  const responseKey = isAssistantRecord ? responseKeyOf(rec) : null;
+  if (responseKey !== null && Array.isArray(r.message?.content)) {
+    foldResponseLine(responseKey, r, recTokens, acc, ctx);
+    return;
+  }
 
   // Count messages the human actually sent: a non-sidechain, non-meta user turn
   // that carries real typed text (string content or a text block) — NOT a
@@ -261,6 +286,103 @@ export function processRecord(
           acc.tools.set(name, t);
         }
       }
+    }
+  }
+}
+
+/** The (message.id, requestId) key of an assistant line, or null when it has no id. */
+function responseKeyOf(rec: object): string | null {
+  const r = rec as { requestId?: unknown; message?: { id?: unknown } };
+  const id = r.message?.id;
+  if (typeof id !== "string" || !id) return null;
+  return `${id}|${typeof r.requestId === "string" ? r.requestId : ""}`;
+}
+
+/**
+ * Fold one line of a keyed assistant response into the accumulator, counting
+ * the response once: the message on its first line, tokens as the max usage
+ * seen (crediting only the increase), and each tool's share as the response's
+ * tokens split across ALL its tool_use blocks so far. Incremental, so callers
+ * need no end-of-file flush and per-file rollups stay additive.
+ */
+function foldResponseLine(
+  key: string,
+  r: {
+    isSidechain?: unknown;
+    sessionId?: unknown;
+    attributionSkill?: unknown;
+    message?: { content?: unknown };
+  },
+  recTokens: number,
+  acc: Accumulator,
+  ctx: FileContext,
+): void {
+  let state = ctx.responses.get(key);
+  if (!state) {
+    state = { tokens: 0, sidechain: r.isSidechain === true, tools: [], toolIds: new Set() };
+    ctx.responses.set(key, state);
+    acc.agent.messageCount += 1;
+    if (state.sidechain) acc.agent.subagentMessages += 1;
+    if (typeof r.sessionId === "string" && r.sessionId) {
+      acc.sessionMessages.set(r.sessionId, (acc.sessionMessages.get(r.sessionId) ?? 0) + 1);
+    }
+  }
+
+  // New tool_use blocks (a repeated block id is the same call, not a new one).
+  const content = r.message?.content as unknown[];
+  for (const block of content) {
+    if (
+      !block ||
+      typeof block !== "object" ||
+      (block as { type?: unknown }).type !== "tool_use" ||
+      typeof (block as { name?: unknown }).name !== "string"
+    ) {
+      continue;
+    }
+    const name = (block as { name: string }).name.slice(0, 128);
+    if (!name) continue;
+    const id = (block as { id?: unknown }).id;
+    if (typeof id === "string") {
+      if (state.toolIds.has(id)) continue;
+      state.toolIds.add(id);
+      ctx.toolNames.set(id, name);
+    }
+    state.tools.push({ name, credited: 0 });
+    const t = acc.tools.get(name) ?? { count: 0, errors: 0, tokens: 0 };
+    t.count += 1;
+    acc.tools.set(name, t);
+  }
+
+  // Skill: counted once per response, carrying the response's tokens.
+  if (state.skill === undefined && typeof r.attributionSkill === "string" && r.attributionSkill) {
+    state.skill = r.attributionSkill.slice(0, 128);
+    const sk = acc.skills.get(state.skill) ?? { count: 0, tokens: 0 };
+    sk.count += 1;
+    sk.tokens += state.tokens;
+    acc.skills.set(state.skill, sk);
+  }
+
+  // Tokens: the response's usage is the max seen; credit only the increase.
+  const tokens = Math.max(state.tokens, recTokens);
+  const delta = tokens - state.tokens;
+  state.tokens = tokens;
+  if (delta > 0) {
+    acc.agent.totalTokens += delta;
+    if (state.sidechain) acc.agent.subagentTokens += delta;
+    if (state.skill !== undefined) {
+      const sk = acc.skills.get(state.skill);
+      if (sk) sk.tokens += delta;
+    }
+  }
+
+  // Re-split the response's tokens across every tool call seen so far.
+  if (state.tools.length > 0) {
+    const share = Math.floor(state.tokens / state.tools.length);
+    for (const tool of state.tools) {
+      if (tool.credited === share) continue;
+      const t = acc.tools.get(tool.name);
+      if (t) t.tokens += share - tool.credited;
+      tool.credited = share;
     }
   }
 }
@@ -511,12 +633,55 @@ export function parseCodexAttrFile(content: string): AttrFileAgg[] {
   return [serializeAcc(acc)];
 }
 
-/** Claude Code transcript roots, including config-dir overrides (best-effort). */
-/** Recursively list *.jsonl files under a dir, newest first, bounded. */
-function listTranscripts(dir: string): string[] {
+/**
+ * Stream one transcript too large to read whole (heavy users have Claude
+ * sessions of several hundred MB). Same per-record processing as the whole-file
+ * parsers; a single line over the per-line cap (a huge pasted file or tool
+ * result) is dropped, which costs this rollup at most that one record.
+ */
+export async function streamAttrFile(
+  path: string,
+  kind: "claude" | "codex",
+  deadline: number,
+): Promise<{ ok: true; items: AttrFileAgg[] } | { ok: false; reason: string }> {
+  const acc = createAccumulator();
+  const claudeCtx = kind === "claude" ? createFileContext() : null;
+  const codexCtx = kind === "codex" ? createCodexContext() : null;
+  const read = await readJsonlStream(
+    path,
+    (line) => {
+      if (!line) return;
+      try {
+        const record = JSON.parse(line);
+        if (claudeCtx) processRecord(record, acc, claudeCtx);
+        else if (codexCtx) processCodexRecord(record, acc, codexCtx);
+      } catch {
+        /* malformed line — skip */
+      }
+    },
+    { deadline, skipOversizedLine: () => true },
+  );
+  return read.ok ? { ok: true, items: [serializeAcc(acc)] } : read;
+}
+
+/** Hard bound on how many transcripts one walk will stat before giving up. */
+const MAX_WALK_FILES = 200_000;
+
+/**
+ * Recursively list *.jsonl files under a dir, keeping the newest `maxFiles`.
+ * Every candidate is collected and sorted BEFORE the cap is applied: capping
+ * during the walk kept whatever readdir returned first, which for Codex's
+ * date-ordered `sessions/YYYY/MM/DD` tree is the OLDEST rollouts. `truncated`
+ * says files were left out, so the caller can report a partial snapshot.
+ */
+export function listTranscripts(
+  dir: string,
+  maxFiles: number = MAX_FILES,
+): { files: string[]; truncated: boolean } {
   const out: Array<{ path: string; mtime: number }> = [];
+  let truncated = false;
   const walk = (d: string) => {
-    if (out.length >= MAX_FILES) return;
+    if (truncated) return;
     let entries: import("node:fs").Dirent[];
     try {
       entries = readdirSync(d, { withFileTypes: true });
@@ -524,23 +689,31 @@ function listTranscripts(dir: string): string[] {
       return;
     }
     for (const e of entries) {
-      if (out.length >= MAX_FILES) return;
+      if (out.length >= MAX_WALK_FILES) {
+        truncated = true;
+        return;
+      }
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
       else if (e.isFile() && e.name.endsWith(".jsonl")) {
         try {
           out.push({ path: p, mtime: statSync(p).mtimeMs });
         } catch {
-          /* unreadable — skip */
+          // Unreadable: its rollup is missing from this scan.
+          truncated = true;
         }
       }
     }
   };
   walk(dir);
-  return out
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, MAX_FILES)
-    .map((f) => f.path);
+  if (out.length > maxFiles) truncated = true;
+  return {
+    files: out
+      .sort((a, b) => b.mtime - a.mtime)
+      .slice(0, maxFiles)
+      .map((f) => f.path),
+    truncated,
+  };
 }
 
 /**
@@ -567,42 +740,60 @@ export async function collectAttribution(
   const deadline = Date.now() + TIME_BUDGET_MS;
   let complete = true;
 
-  const mergeInto = (items: AttrFileAgg[][] | null): void => {
-    if (!items) {
+  const mergeInto = (res: {
+    itemsByFile: AttrFileAgg[][] | null;
+    skipped?: string[];
+    permissionDenied?: string[];
+  }): void => {
+    if (!res.itemsByFile) {
       complete = false; // timed out — progress persisted, resume next tick
       return;
     }
-    for (const perFile of items) for (const agg of perFile) mergeAgg(acc, agg);
+    // A file skipped for size or permissions is missing from the rollup.
+    if (res.skipped || res.permissionDenied) complete = false;
+    for (const perFile of res.itemsByFile) for (const agg of perFile) mergeAgg(acc, agg);
+  };
+  const list = (dirs: string[]): string[] => {
+    const files: string[] = [];
+    for (const dir of dirs) {
+      const listed = listTranscripts(dir);
+      if (listed.truncated) complete = false;
+      files.push(...listed.files);
+    }
+    return files;
   };
 
   try {
     // Claude Code — rich format (tool_use, attributionSkill, isSidechain).
-    const claudeFiles: string[] = [];
     // Same roots as the usage readers (comma-separated CLAUDE_CONFIG_DIR,
     // CODEX_HOME, archived Codex sessions), resolved per call from `env`, so
     // the rollups describe exactly the transcripts whose usage was counted.
-    for (const dir of resolveClaudeProjectDirs(env)) claudeFiles.push(...listTranscripts(dir));
+    const claudeFiles = list(resolveClaudeProjectDirs(env));
     if (claudeFiles.length > 0) {
       const res = await readFilesWithCache<AttrFileAgg>({
         files: claudeFiles,
         cachePath: nativeCachePath("attribution-claude", env),
         version: ATTRIBUTION_CACHE_VERSION,
         parseFile: parseClaudeAttrFile,
+        streamFile: (path) => streamAttrFile(path, "claude", deadline),
+        streamOversizedOnly: true,
         deadline,
       });
-      mergeInto(res.itemsByFile);
+      mergeInto(res);
     }
     // Codex — rollout format (function_call, token_count).
-    const codexFiles = resolveCodexSessionsDirs(env).flatMap((dir) => listTranscripts(dir));
+    const codexFiles = list(resolveCodexSessionsDirs(env));
     if (codexFiles.length > 0) {
       const res = await readFilesWithCache<AttrFileAgg>({
         files: codexFiles,
         cachePath: nativeCachePath("attribution-codex", env),
         version: ATTRIBUTION_CACHE_VERSION,
         parseFile: parseCodexAttrFile,
+        streamFile: (path) => streamAttrFile(path, "codex", deadline),
+        streamOversizedOnly: true,
         deadline,
       });
-      mergeInto(res.itemsByFile);
+      mergeInto(res);
     }
   } catch {
     /* anything unexpected — return whatever we have (mark partial) */

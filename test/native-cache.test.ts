@@ -220,6 +220,8 @@ describe("readFilesWithCache — generic cache mechanics", () => {
       expect(parsed).toBe(false);
       expect(result.itemsByFile).toEqual([]);
       expect(result.filesRead).toBe(0);
+      // The skip is reported, so callers know the scan is partial.
+      expect(result.skipped).toEqual([oversized]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -482,6 +484,39 @@ describe("claude native reader resilience", () => {
     } finally {
       if (prevTz === undefined) delete process.env.TZ;
       else process.env.TZ = prevTz;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readFilesWithCache streamOversizedOnly", () => {
+  it("reads small files whole, streams big ones, and skips a big one the stream can't finish", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-fcache-lenient-"));
+    try {
+      const small = join(dir, "small.txt");
+      const big = join(dir, "big.txt");
+      const broken = join(dir, "broken.txt");
+      await writeFile(small, "s");
+      await writeFile(big, "b".repeat(64));
+      await writeFile(broken, "x".repeat(64));
+      const streamed: string[] = [];
+      const res = await readFilesWithCache<string>({
+        files: [small, big, broken],
+        cachePath: join(dir, "cache.json"),
+        version: 1,
+        maxFileBytes: 16,
+        parseFile: (content) => [`whole:${content}`],
+        streamFile: async (path) => {
+          streamed.push(path);
+          return path === broken ? { ok: false, reason: "too-large" } : { ok: true, items: ["streamed"] };
+        },
+        streamOversizedOnly: true,
+        deadline: Date.now() + 5_000,
+      });
+      expect(streamed).toEqual([big, broken]);
+      expect(res.itemsByFile).toEqual([["whole:s"], ["streamed"]]);
+      expect(res.skipped).toEqual([broken]);
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

@@ -83,11 +83,11 @@ use that agent. If the numbers are right locally but your page is stale, run
 ```
 npx whoburnedmore                sign in, submit, land on the leaderboard, open your dashboard
 npx whoburnedmore --board=CODE   compare with friends — sign in and join their board
-npx whoburnedmore --org=SLUG     submit to your organization's board (companies/hackathons)
+npx whoburnedmore --org=SLUG --pass=CODE  submit to your organization's board (companies/hackathons)
 npx whoburnedmore --local        build the dashboard locally and open it (offline, no upload)
 npx whoburnedmore --dry-run      print exactly what would be sent, send nothing
 npx whoburnedmore --no-submit    collect locally, send nothing
-npx whoburnedmore link --token=TOKEN  bind a server/VM to your account (token from your profile)
+npx whoburnedmore link           bind a server/VM to your account (paste the one-time code from your profile)
 npx whoburnedmore daemon         keep syncing in the foreground (containers with no scheduler)
 npx whoburnedmore private        hide your dashboard from the leaderboard
 npx whoburnedmore public         put it back

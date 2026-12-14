@@ -97,4 +97,30 @@ describe("loadLivePricing", () => {
       server.close();
     }
   });
+
+  it("backs off for an hour after a failed fetch instead of retrying every run", async () => {
+    const path = await tmpCachePath();
+    let hits = 0;
+    const { createServer } = await import("node:http");
+    const server = createServer((_req, res) => {
+      hits++;
+      res.statusCode = 503;
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, r));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const env = {
+        WHOBURNEDMORE_PRICING_URL: `http://127.0.0.1:${port}/prices.json`,
+      } as NodeJS.ProcessEnv;
+      const t0 = Date.now();
+      expect(await loadLivePricing(env, () => t0, path)).toBe("baked");
+      expect(await loadLivePricing(env, () => t0 + 30 * 60 * 1000, path)).toBe("baked");
+      expect(hits).toBe(1);
+      expect(await loadLivePricing(env, () => t0 + 61 * 60 * 1000, path)).toBe("baked");
+      expect(hits).toBe(2);
+    } finally {
+      server.close();
+    }
+  });
 });

@@ -12,7 +12,10 @@ import {
   buildLaunchdPlist,
   buildSystemdService,
   buildSystemdTimer,
+  CRON_MARKER,
   cronSchedule,
+  isAutoSyncCronLine,
+  runningInsideLaunchAgent,
   expectedLinuxCronLine,
   plistDrift,
   reconcileAction,
@@ -494,5 +497,51 @@ describe("rotateLogIfLarge (log rotation)", () => {
 
   it("is a no-op (no throw) when the log does not exist", () => {
     expect(rotateLogIfLarge(join(dir, "nope.log"), 1024)).toBe(false);
+  });
+});
+
+describe("cron line ownership", () => {
+  it("marks the generated line and recognises it", () => {
+    const line = expectedLinuxCronLine({ npmPath: "/usr/local/bin/npm", logPath: "/tmp/sync.log" });
+    expect(line.endsWith(CRON_MARKER)).toBe(true);
+    expect(isAutoSyncCronLine(line)).toBe(true);
+  });
+
+  it("recognises lines written by older CLIs", () => {
+    expect(isAutoSyncCronLine(
+      "*/15 * * * * PATH='/usr/bin' '/usr/bin/npm' 'exec' '--yes' '--package' 'whoburnedmore@0.9.20' '--' 'whoburnedmore' 'sync' >'/home/a/.config/whoburnedmore/sync.log' 2>&1",
+    )).toBe(true);
+    expect(isAutoSyncCronLine(
+      '0 * * * * "/usr/bin/node" "/home/a/.npm/_npx/1/node_modules/whoburnedmore/dist/index.js" sync >"/home/a/.config/whoburnedmore/sync.log" 2>&1',
+    )).toBe(true);
+  });
+
+  it("leaves the user's own lines and commented-out lines alone", () => {
+    expect(isAutoSyncCronLine("0 3 * * * cd ~/src/whoburnedmore && git pull")).toBe(false);
+    expect(isAutoSyncCronLine("0 3 * * * rsync -a ~/whoburnedmore /backup")).toBe(false);
+    const ours = expectedLinuxCronLine({ npmPath: "/usr/local/bin/npm", logPath: "/tmp/sync.log" });
+    expect(isAutoSyncCronLine(`# ${ours}`)).toBe(false);
+    expect(isAutoSyncCronLine("")).toBe(false);
+  });
+});
+
+describe("systemd service hardening", () => {
+  it("escapes `$` in ExecStart so systemd doesn't expand it", () => {
+    const service = buildSystemdService(["/home/a$b/npm", "exec"], [["PATH", "/usr/bin"]], "/tmp/sync.log");
+    expect(service).toContain('ExecStart="/home/a$$b/npm" "exec"');
+  });
+
+  it("writes output to sync.log like the other platforms", () => {
+    const service = buildSystemdService(["/usr/bin/npm"], [["PATH", "/usr/bin"]], "/home/a/50%/sync.log");
+    expect(service).toContain("StandardOutput=append:/home/a/50%%/sync.log");
+    expect(service).toContain("StandardError=append:/home/a/50%%/sync.log");
+  });
+});
+
+describe("runningInsideLaunchAgent", () => {
+  it("is true only inside our own launchd job", () => {
+    expect(runningInsideLaunchAgent({ XPC_SERVICE_NAME: "com.whoburnedmore.sync" })).toBe(true);
+    expect(runningInsideLaunchAgent({ XPC_SERVICE_NAME: "application.com.apple.Terminal.123" })).toBe(false);
+    expect(runningInsideLaunchAgent({})).toBe(false);
   });
 });

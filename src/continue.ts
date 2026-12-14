@@ -261,5 +261,12 @@ export async function collectContinue(
     verified: false,
     requestCount: b.requestCount,
   }));
-  return { entries, found: true, filesScanned: res.filesRead };
+  return {
+    entries,
+    found: true,
+    filesScanned: res.filesRead,
+    // A skipped file leaves this scan partial: keep its rows, but flag it like
+    // a timeout so request fingerprints are never lowered on its account.
+    ...(res.skipped || res.permissionDenied ? { timedOut: true } : {}),
+  };
 }

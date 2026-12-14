@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -185,7 +185,8 @@ describe("vscodeGlobalStorageRoots", () => {
 
 describe("collectVscodeAgent — reads task dirs on disk", () => {
   it("invalidates caches created before the hardened date semantics", () => {
-    expect(VSCODE_CACHE_VERSION).toBe(2);
+    // 3: also counts Cline's deleted_api_reqs and subagent_usage rows.
+    expect(VSCODE_CACHE_VERSION).toBe(3);
   });
 
   it("reads <root>/<extId>/tasks/*/ui_messages.json and aggregates, or found:false when absent", async () => {
@@ -225,6 +226,65 @@ describe("collectVscodeAgent — reads task dirs on disk", () => {
       expect(empty.found).toBe(false);
       expect(empty.entries).toEqual([]);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("aggregateVscodeAgentEntries — Cline aggregate rows", () => {
+  it("adds deleted_api_reqs and subagent_usage tokens and cost, like Cline's getApiMetrics, without counting them as requests", () => {
+    const aggregate = (say: string, payload: Record<string, unknown>) => ({
+      ts: TS,
+      type: "say",
+      say,
+      text: JSON.stringify(payload),
+      modelInfo: { modelId: "claude-sonnet-4-5", providerId: "anthropic", mode: "act" },
+    });
+    const entries = aggregateVscodeAgentEntries("cline", [
+      apiReq({ ts: TS, tokensIn: 100, tokensOut: 10, cost: 0.1, modelId: "claude-sonnet-4-5" }),
+      aggregate("deleted_api_reqs", { tokensIn: 5000, tokensOut: 500, cacheWrites: 1, cacheReads: 0, cost: 0.5 }),
+      aggregate("subagent_usage", { source: "subagents", tokensIn: 7000, tokensOut: 700, cacheWrites: 0, cacheReads: 0, cost: 0.7 }),
+      aggregate("subagent_usage", { source: "subagents" }), // no usage yet
+      { ts: TS, type: "say", say: "subagent_usage", text: "{not-json" },
+    ]);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      inputTokens: 12_100,
+      outputTokens: 1_210,
+      cacheCreationTokens: 1,
+      requestCount: 1,
+    });
+    expect(entries[0].costUSD).toBeCloseTo(1.3, 6);
+  });
+});
+
+describe("collectVscodeAgent — partial scans", () => {
+  // POSIX permission bits (and a non-root user) are needed to make a file unreadable.
+  const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
+  it.skipIf(!canDenyRead)("keeps the readable rows but flags the scan non-authoritative when a task file can't be read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-vscode-skip-"));
+    const extId = "saoudrizwan.claude-dev";
+    const ok = join(dir, extId, "tasks", "task-ok");
+    const locked = join(dir, extId, "tasks", "task-locked");
+    await mkdir(ok, { recursive: true });
+    await mkdir(locked, { recursive: true });
+    await writeFile(join(ok, "ui_messages.json"), JSON.stringify([apiReq({ ts: TS, tokensIn: 1, tokensOut: 1 })]));
+    const lockedFile = join(locked, "ui_messages.json");
+    await writeFile(lockedFile, JSON.stringify([apiReq({ ts: TS, tokensIn: 100, tokensOut: 10 })]));
+    await chmod(lockedFile, 0o000);
+    try {
+      const res = await collectVscodeAgent({
+        tool: "cline",
+        extIds: [extId],
+        roots: [dir],
+        env: { WHOBURNEDMORE_CONFIG_DIR: dir } as NodeJS.ProcessEnv,
+        cachePath: join(dir, "cache.json"),
+      });
+      expect(res.found).toBe(true);
+      expect(total(res.entries[0])).toBe(2);
+      expect(res.timedOut).toBe(true);
+    } finally {
+      await chmod(lockedFile, 0o600).catch(() => undefined);
       await rm(dir, { recursive: true, force: true });
     }
   });

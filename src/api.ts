@@ -116,8 +116,25 @@ export function browserOpenCommand(
 }
 
 /** Parse a response body as JSON, tolerating empty or non-JSON responses. */
-async function readJson<T>(res: Response): Promise<T> {
-  const text = await readTextResponseCapped(res, MAX_SERVER_RESPONSE_BYTES);
+export async function readJson<T>(res: Response): Promise<T> {
+  // 204 No Content (and HEAD-like replies) carry no body at all.
+  if (!res.body) return {} as T;
+  let text: string;
+  try {
+    text = await readTextResponseCapped(res, MAX_SERVER_RESPONSE_BYTES);
+  } catch (err) {
+    // The 30s timeout firing mid-body, an oversized error page, or a body that
+    // isn't UTF-8: give a plain message rather than a raw "operation was
+    // aborted" or decoder error.
+    if (err instanceof Error && err.message === "response body too large") {
+      throw new Error(`the leaderboard server's response was too large to read (HTTP ${res.status})`);
+    }
+    throw new Error(
+      res.status >= 500
+        ? "the leaderboard server is temporarily unavailable — try again in a minute"
+        : `couldn't read the leaderboard server's response (HTTP ${res.status}) — try again in a minute`,
+    );
+  }
   if (!text) return {} as T;
   try {
     return JSON.parse(text) as T;

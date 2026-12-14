@@ -88,6 +88,11 @@ export function argumentProblem(args: string[], command: string): string | null 
     if (!a.startsWith("-")) continue;
     const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
     if (!KNOWN_FLAGS.has(name)) return `Unknown option ${name}.`;
+    // `--token` was retired everywhere: a secret on the command line leaks into
+    // shell history and process listings. Refuse it before anything runs.
+    if (name === "--token") {
+      return "--token is no longer accepted (command-line secrets leak into shell history). Run `npx whoburnedmore link` and paste the code when prompted, or set WHOBURNEDMORE_INSTALL_TOKEN.";
+    }
     // On/off flags are matched exactly elsewhere, so `--dry-run=true` would be
     // accepted here yet NOT treated as --dry-run: refuse the `=` form.
     if (!VALUE_FLAGS.has(name) && a.includes("=")) {
@@ -100,6 +105,13 @@ export function argumentProblem(args: string[], command: string): string | null 
       }
       if (!a.includes("=")) i++;
     }
+  }
+  // A join password only means something with an org; on its own it would be
+  // ignored while the run still uploads.
+  const hasPass = args.some((a) => /^--(pass|code)(=|$)/.test(a));
+  const hasOrg = args.some((a) => /^--org(=|$)/.test(a));
+  if (hasPass && !hasOrg) {
+    return "--pass only works together with --org, for example --org=SLUG --pass=PASSWORD.";
   }
   const noUpload = NO_UPLOAD_FLAGS.filter((f) => args.includes(f));
   if (args.includes("--watch")) {

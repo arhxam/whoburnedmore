@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
@@ -9,8 +9,11 @@ import {
   createAccumulator,
   createCodexContext,
   createFileContext,
+  listTranscripts,
+  parseClaudeAttrFile,
   processCodexRecord,
   processRecord,
+  streamAttrFile,
 } from "../src/attribution.js";
 
 const assistant = (over: Record<string, unknown> = {}) => ({
@@ -316,6 +319,138 @@ describe("collectAttribution transcript roots", () => {
       expect(result.complete).toBe(true);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("processRecord — one API response written as several lines", () => {
+  // Claude Code writes thinking, text and each tool_use of ONE response as
+  // separate lines that all repeat the response's usage block.
+  const line = (blocks: unknown[], over: Record<string, unknown> = {}, output = 50) =>
+    assistant({
+      requestId: "req_1",
+      message: {
+        id: "msg_1",
+        role: "assistant",
+        model: "claude-opus-4-8",
+        usage: { input_tokens: 100, output_tokens: output, cache_creation_input_tokens: 10, cache_read_input_tokens: 40 },
+        content: blocks,
+      },
+      ...over,
+    });
+
+  it("counts the response once and splits its tokens across all its tool calls", () => {
+    const acc = createAccumulator();
+    const ctx = createFileContext();
+    processRecord(line([{ type: "thinking", thinking: "…" }], { attributionSkill: "ultragoal:goal" }), acc, ctx);
+    processRecord(line([{ type: "tool_use", name: "Bash", id: "t1" }], { attributionSkill: "ultragoal:goal" }), acc, ctx);
+    processRecord(line([{ type: "tool_use", name: "Read", id: "t2" }], { attributionSkill: "ultragoal:goal" }), acc, ctx);
+    // A resumed copy of the same line in the same file adds nothing.
+    processRecord(line([{ type: "tool_use", name: "Read", id: "t2" }]), acc, ctx);
+    const { tools, skills, agent, sessionMessages } = accumulatorToResult(acc);
+    expect(agent.messageCount).toBe(1);
+    expect(agent.totalTokens).toBe(200);
+    expect(sessionMessages.get("sess-1")).toBe(1);
+    expect(tools.find((t) => t.name === "Bash")).toMatchObject({ count: 1, tokens: 100 });
+    expect(tools.find((t) => t.name === "Read")).toMatchObject({ count: 1, tokens: 100 });
+    expect(skills.find((s) => s.name === "ultragoal:goal")).toMatchObject({ count: 1, tokens: 200 });
+  });
+
+  it("takes the largest usage seen when a later line of the response reports more output", () => {
+    const acc = createAccumulator();
+    const ctx = createFileContext();
+    processRecord(line([{ type: "tool_use", name: "Bash", id: "t1" }], { isSidechain: true }, 1), acc, ctx);
+    processRecord(line([{ type: "text", text: "done" }], { isSidechain: true }, 250), acc, ctx);
+    const { tools, agent } = accumulatorToResult(acc);
+    expect(agent).toMatchObject({ messageCount: 1, totalTokens: 400, subagentMessages: 1, subagentTokens: 400 });
+    expect(tools.find((t) => t.name === "Bash")).toMatchObject({ count: 1, tokens: 400 });
+  });
+
+  it("still matches tool errors to a tool_use recorded on a keyed line", () => {
+    const acc = createAccumulator();
+    const ctx = createFileContext();
+    processRecord(line([{ type: "tool_use", name: "Bash", id: "t9" }]), acc, ctx);
+    processRecord(
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", is_error: true }] } },
+      acc,
+      ctx,
+    );
+    expect(accumulatorToResult(acc).tools.find((t) => t.name === "Bash")).toMatchObject({ errors: 1 });
+  });
+});
+
+describe("listTranscripts", () => {
+  it("keeps the NEWEST files when over the cap, even when readdir lists the oldest first", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wbm-attr-list-"));
+    try {
+      // Codex layout: sessions/YYYY/MM/DD sorts oldest first.
+      const days = ["2026/01/01", "2026/06/01", "2026/12/01"];
+      for (const [i, day] of days.entries()) {
+        const dir = join(root, ...day.split("/"));
+        await mkdir(dir, { recursive: true });
+        const file = join(dir, "rollout.jsonl");
+        await writeFile(file, "{}\n");
+        const t = new Date(2026, i * 5, 1);
+        await utimes(file, t, t);
+      }
+      const capped = listTranscripts(root, 2);
+      expect(capped.truncated).toBe(true);
+      expect(capped.files.map((f) => f.slice(root.length + 1, root.length + 11))).toEqual(["2026/12/01", "2026/06/01"]);
+      expect(listTranscripts(root, 5).truncated).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("collectAttribution partial scans", () => {
+  const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
+  it.skipIf(!canDenyRead)("reports an incomplete snapshot when a transcript can't be read", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wbm-attr-skip-"));
+    const project = join(root, "claude", "projects", "p");
+    await mkdir(project, { recursive: true });
+    const line = JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", name: "Bash" }] } }) + "\n";
+    await writeFile(join(project, "ok.jsonl"), line);
+    const locked = join(project, "locked.jsonl");
+    await writeFile(locked, line);
+    await chmod(locked, 0o000);
+    try {
+      const result = await collectAttribution({
+        HOME: join(root, "home"),
+        CLAUDE_CONFIG_DIR: join(root, "claude"),
+        CODEX_HOME: join(root, "codex"),
+        WHOBURNEDMORE_CONFIG_DIR: join(root, "cfg"),
+      } as NodeJS.ProcessEnv);
+      expect(result.tools.map((t) => t.name)).toEqual(["Bash"]);
+      expect(result.complete).toBe(false);
+    } finally {
+      await chmod(locked, 0o600).catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("streamAttrFile (transcripts too large to read whole)", () => {
+  it("produces the same rollup as the whole-file parser, dropping only an oversized line", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-attr-stream-"));
+    try {
+      const tool = (id: string) => assistant({
+        requestId: `req-${id}`,
+        message: {
+          ...assistant().message,
+          id: `msg-${id}`,
+          content: [{ type: "tool_use", id: `tu-${id}`, name: "Read", input: {} }],
+        },
+      });
+      const lines = [tool("a"), tool("b"), tool("b"), assistant({ isSidechain: true })]
+        .map((r) => JSON.stringify(r));
+      const content = `${lines.join("\n")}\n`;
+      const path = join(dir, "s.jsonl");
+      await writeFile(path, content);
+      const streamed = await streamAttrFile(path, "claude", Date.now() + 10_000);
+      expect(streamed).toEqual({ ok: true, items: parseClaudeAttrFile(content) });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

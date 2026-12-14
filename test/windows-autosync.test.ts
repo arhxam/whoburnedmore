@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildWindowsLauncher, buildWindowsTaskXml, decodeTaskXml, installWindowsSync, readWindowsTask,
   resolveWindowsNpmCli, uninstallWindowsSync, windowsLauncherPath, windowsTaskDrift,
-  windowsTaskEnabled, type WindowsSyncOptions,
+  windowsTaskEnabled, psQuote, type WindowsSyncOptions,
 } from "../src/windows-autosync.js";
 import { syncCommandArgs } from "../src/autosync.js";
 
@@ -296,4 +296,12 @@ describe.skipIf(process.platform !== "win32")("native Windows launcher", () => {
       expect(removed.status).toBe(0);
     }
   }, 35_000);
+});
+
+describe("psQuote", () => {
+  it("doubles ASCII and typographic single quotes, which PowerShell treats alike", () => {
+    expect(psQuote("C:\\Users\\O'Brien")).toBe("'C:\\Users\\O''Brien'");
+    expect(psQuote("C:\\Users\\O\u2019Brien")).toBe("'C:\\Users\\O\u2019\u2019Brien'");
+    expect(psQuote("\u2018a\u201Ab\u201B")).toBe("'\u2018\u2018a\u201A\u201Ab\u201B\u201B'");
+  });
 });

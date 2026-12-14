@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   existsSync,
@@ -362,8 +362,7 @@ export function installAutoSync(): string {
     const plistPath = launchAgentPath();
     mkdirSync(join(homedir(), "Library", "LaunchAgents"), { recursive: true });
     writeFileSync(plistPath, expectedDarwinPlist());
-    spawnSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
-    spawnSync("launchctl", ["load", plistPath], { stdio: "ignore" });
+    reloadLaunchAgent(plistPath);
     return `launchd agent installed (${plistPath}), syncing every ${syncIntervalLabel()}`;
   }
   if (os === "linux") {
@@ -371,10 +370,20 @@ export function installAutoSync(): string {
     // timer for the many VMs/containers that ship without crontab. If neither
     // is available, point the user at the portable foreground daemon instead of
     // dying silently — on a server that's the difference between tracking and not.
-    const viaCron = tryInstallCron();
-    if (viaCron) return viaCron;
-    const viaSystemd = tryInstallSystemd();
-    if (viaSystemd) return viaSystemd;
+    //
+    // Reinstall into whichever mechanism already owns the job, and remove the
+    // other one after a successful install, so a host never ends up with two
+    // schedulers (one of them pinned to an old CLI) syncing side by side.
+    const order = linuxSyncMechanism() === "systemd"
+      ? [tryInstallSystemd, tryInstallCron]
+      : [tryInstallCron, tryInstallSystemd];
+    for (const attempt of order) {
+      const installed = attempt();
+      if (!installed) continue;
+      if (attempt === tryInstallCron) removeSystemdUnits();
+      else removeCronLines();
+      return installed;
+    }
     throw new Error(
       "could not install background sync: no usable crontab or systemd user timer. " +
         "Run `whoburnedmore daemon` under your process manager (systemd service, Docker CMD, pm2 or nohup) to keep syncing.",
@@ -385,6 +394,38 @@ export function installAutoSync(): string {
     return `windowless scheduled task installed, syncing every ${syncIntervalLabel()} while signed in (log: ${syncLogPath()})`;
   }
   throw new Error(`auto-sync is not supported on ${os}`);
+}
+
+/**
+ * True when this process is running inside our own launchd job. launchd sets
+ * XPC_SERVICE_NAME to the job label, and npm exec passes it on to the CLI.
+ */
+export function runningInsideLaunchAgent(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.XPC_SERVICE_NAME === LABEL;
+}
+
+/**
+ * Make launchd pick up a rewritten plist. From a terminal that's a plain
+ * unload + load. From inside the job itself (a background tick that found
+ * drift), `launchctl unload` stops the job and kills its process group, so
+ * this process would die before `load` ran and the agent would stay unloaded
+ * until the next login. In that case hand both steps to a detached shell in its
+ * own session, which waits for this process to exit before reloading.
+ */
+function reloadLaunchAgent(plistPath: string): void {
+  if (runningInsideLaunchAgent()) {
+    const script =
+      'i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 600 ]; do sleep 1; i=$((i+1)); done; ' +
+      'launchctl unload "$2" >/dev/null 2>&1; launchctl load "$2" >/dev/null 2>&1';
+    const child = spawn("/bin/sh", ["-c", script, "sh", String(process.pid), plistPath], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+    return;
+  }
+  spawnSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
+  spawnSync("launchctl", ["load", plistPath], { stdio: "ignore" });
 }
 
 /** Cron schedule expression for the sync interval (sub-hour → minute field). */
@@ -411,7 +452,25 @@ export function expectedLinuxCronLine(opts?: {
   // becomes stdin), so a path/value containing `%` would corrupt the line —
   // escape every `%` as `\%`; cron strips the backslash and hands `%` to sh.
   const commandField = `${envPrefix} ${command} ${redirect}`.replaceAll("%", "\\%");
-  return `${cronSchedule()} ${commandField}`;
+  // The trailing shell comment marks the line as ours, so install/uninstall
+  // never touch a user's own crontab lines that merely mention whoburnedmore.
+  return `${cronSchedule()} ${commandField} ${CRON_MARKER}`;
+}
+
+/** Shell comment appended to the cron line we own. */
+export const CRON_MARKER = "# whoburnedmore-autosync";
+
+/**
+ * Is this crontab line the background sync we installed? Lines we write carry
+ * CRON_MARKER; lines from CLIs before the marker existed are recognised by
+ * running `whoburnedmore … sync`. Commented-out lines are never ours to manage:
+ * a user who disabled the job by hand keeps it disabled.
+ */
+export function isAutoSyncCronLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed === "" || trimmed.startsWith("#")) return false;
+  if (trimmed.endsWith(CRON_MARKER)) return true;
+  return trimmed.includes("whoburnedmore") && /(^|[\s'"])sync['"]?(\s|$)/.test(trimmed);
 }
 
 // --- systemd user-timer fallback (linux) ---------------------------------
@@ -454,8 +513,15 @@ export function systemdQuote(value: string): string {
 export function buildSystemdService(
   commandArgs: string[] = syncCommandArgs(),
   envPairs: Array<[string, string]> = syncEnv({ npmPath: commandArgs[0] }),
+  logPath: string = syncLogPath(),
 ): string {
-  const execStart = commandArgs.map(systemdQuote).join(" ");
+  // ExecStart (unlike Environment=) also expands `$VAR`, so a literal `$` in a
+  // path must be written `$$`.
+  const execStart = commandArgs.map((arg) => systemdQuote(arg).replaceAll("$", "$$$$")).join(" ");
+  // Send output to the same sync.log the other platforms use, so `status` and
+  // the docs point at a file that exists. `append:` takes the rest of the line
+  // as the path; only `%` specifiers need escaping there.
+  const logTarget = `append:${logPath.replaceAll("%", "%%")}`;
   // systemd starts the unit with its own minimal PATH; npm's `env node` shebang
   // needs node's dir on it, and the user's identity/endpoint env must carry over
   // so background submits as the same account — same as the launchd plist.
@@ -469,6 +535,8 @@ Description=whoburnedmore background token-usage sync
 Type=oneshot
 ${envLines}
 ExecStart=${execStart}
+StandardOutput=${logTarget}
+StandardError=${logTarget}
 `;
 }
 
@@ -499,7 +567,7 @@ function binaryExists(cmd: string, probeArgs: string[] = ["--version"]): boolean
  */
 export function linuxSyncMechanism(): "cron" | "systemd" | "none" {
   const cron = spawnSync("crontab", ["-l"], { encoding: "utf8" });
-  if (!cron.error && cron.status === 0 && cron.stdout.includes("whoburnedmore")) {
+  if (!cron.error && cron.status === 0 && cron.stdout.split("\n").some(isAutoSyncCronLine)) {
     return "cron";
   }
   if (existsSync(systemdTimerPath())) return "systemd";
@@ -509,17 +577,54 @@ export function linuxSyncMechanism(): "cron" | "systemd" | "none" {
 /** Install the cron entry; returns a description, or null if cron is unusable. */
 function tryInstallCron(): string | null {
   if (!binaryExists("crontab", ["-l"])) return null;
+  // A crontab binary without a running cron daemon (WSL without systemd, many
+  // containers) would accept the line and then never run it.
+  if (!cronDaemonRunning()) return null;
   const line = expectedLinuxCronLine();
   const current = spawnSync("crontab", ["-l"], { encoding: "utf8" });
   const existing = current.status === 0 ? current.stdout : "";
   const kept = existing
     .split("\n")
-    .filter((l) => !l.includes("whoburnedmore"))
+    .filter((l) => !isAutoSyncCronLine(l))
     .join("\n");
   const next = `${kept.trimEnd()}\n${line}\n`.replace(/^\n+/, "");
   const res = spawnSync("crontab", ["-"], { input: next });
   if (res.status !== 0) return null;
   return `cron entry installed, syncing every ${syncIntervalLabel()}`;
+}
+
+/**
+ * Is a cron daemon running? Checked with pgrep for the common daemon names
+ * (cron on Debian/Ubuntu, crond on RHEL/Alpine/busybox). Without pgrep we
+ * can't tell, so assume yes, which is how the CLI behaved before this check.
+ */
+function cronDaemonRunning(): boolean {
+  for (const name of ["cron", "crond"]) {
+    const res = spawnSync("pgrep", ["-x", name], { stdio: "ignore" });
+    if (res.error) return true;
+    if (res.status === 0) return true;
+  }
+  return false;
+}
+
+/** Remove our crontab line(s), if any. Returns whether anything was removed. */
+function removeCronLines(): boolean {
+  const current = spawnSync("crontab", ["-l"], { encoding: "utf8" });
+  if (current.error || current.status !== 0) return false;
+  const lines = current.stdout.split("\n");
+  if (!lines.some(isAutoSyncCronLine)) return false;
+  spawnSync("crontab", ["-"], { input: lines.filter((l) => !isAutoSyncCronLine(l)).join("\n") });
+  return true;
+}
+
+/** Disable and delete our systemd user timer, if installed. */
+function removeSystemdUnits(): boolean {
+  if (!existsSync(systemdTimerPath()) && !existsSync(systemdServicePath())) return false;
+  spawnSync("systemctl", ["--user", "disable", "--now", `${SYSTEMD_UNIT}.timer`], { stdio: "ignore" });
+  rmSync(systemdServicePath(), { force: true });
+  rmSync(systemdTimerPath(), { force: true });
+  spawnSync("systemctl", ["--user", "daemon-reload"], { stdio: "ignore" });
+  return true;
 }
 
 /** Install a systemd user timer; returns a description, or null if unusable. */
@@ -560,28 +665,9 @@ export function uninstallAutoSync(): string {
     return "launchd agent removed";
   }
   if (os === "linux") {
-    let removed = false;
-    const current = spawnSync("crontab", ["-l"], { encoding: "utf8" });
-    if (!current.error && current.status === 0 && current.stdout.includes("whoburnedmore")) {
-      const next = current.stdout
-        .split("\n")
-        .filter((l) => !l.includes("whoburnedmore"))
-        .join("\n");
-      spawnSync("crontab", ["-"], { input: next });
-      removed = true;
-    }
-    if (existsSync(systemdTimerPath())) {
-      spawnSync(
-        "systemctl",
-        ["--user", "disable", "--now", `${SYSTEMD_UNIT}.timer`],
-        { stdio: "ignore" },
-      );
-      rmSync(systemdServicePath(), { force: true });
-      rmSync(systemdTimerPath(), { force: true });
-      spawnSync("systemctl", ["--user", "daemon-reload"], { stdio: "ignore" });
-      removed = true;
-    }
-    return removed ? "background sync removed" : "nothing to remove";
+    const removedCron = removeCronLines();
+    const removedSystemd = removeSystemdUnits();
+    return removedCron || removedSystemd ? "background sync removed" : "nothing to remove";
   }
   if (os === "win32") {
     uninstallWindowsSync(defaultConfigDir());
@@ -631,7 +717,7 @@ function readInstalledAgent(): string | null {
     if (mech === "cron") {
       const current = spawnSync("crontab", ["-l"], { encoding: "utf8" });
       if (current.error || current.status !== 0) return null;
-      return current.stdout.split("\n").find((l) => l.includes("whoburnedmore")) ?? null;
+      return current.stdout.split("\n").find(isAutoSyncCronLine) ?? null;
     }
     if (mech === "systemd") return readInstalledSystemd();
     return null;
@@ -662,7 +748,17 @@ export function autoSyncDrift(): DriftState {
   const expected = expectedAgent();
   // Unsupported platforms fall back to existence-only.
   if (expected === null) return autoSyncInstalled() ? "ok" : "absent";
-  return plistDrift(readInstalledAgent(), expected);
+  const state = plistDrift(readInstalledAgent(), expected);
+  // A plist that matches but isn't loaded (an interrupted reload, a failed
+  // `launchctl load`) syncs nothing; treat it as drift so a run reloads it.
+  // Inside the job it is loaded by definition, so skip the launchctl call.
+  if (
+    state === "ok" && platform() === "darwin" &&
+    !runningInsideLaunchAgent() && !autoSyncLoaded()
+  ) {
+    return "drift";
+  }
+  return state;
 }
 
 /**

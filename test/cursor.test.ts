@@ -137,6 +137,30 @@ describe("Cursor SQLite fallback", () => {
   });
 });
 
+describe("Cursor token read via node:sqlite", () => {
+  it("closes the database handle even when the query throws (missing ItemTable)", async () => {
+    let sqlite: typeof import("node:sqlite");
+    try {
+      sqlite = await import("node:sqlite");
+    } catch {
+      return; // node:sqlite needs Node 22.5+
+    }
+    const root = mkdtempSync(join(tmpdir(), "wbm-sqlite-close-"));
+    const db = join(root, "state.vscdb");
+    const setup = new sqlite.DatabaseSync(db);
+    setup.exec("CREATE TABLE other (k TEXT)");
+    setup.close();
+    const close = vi.spyOn(sqlite.DatabaseSync.prototype, "close");
+    try {
+      readCursorToken(db);
+      expect(close).toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("fetchCursorEvents pagination", () => {
   afterEach(() => vi.unstubAllGlobals());
 

@@ -36,6 +36,7 @@ import { loadLivePricing } from "./pricing-live.js";
 import {
   estimateCostUSD,
   floorCostAtListPrice,
+  LIST_PRICE_TOOLS,
   resolveModelPrice,
   tableCostUSD,
 } from "./pricing.js";
@@ -157,16 +158,6 @@ function normCost(n: unknown): number {
 }
 
 /**
- * Sources whose ccusage cost is derived from a token price table rather than
- * read from the agent's own billing record. When that table predates a model,
- * ccusage reports real tokens at $0; our shared table (refreshed from LiteLLM
- * each run) may already know the model, and for these a family-tier guess is
- * used as a last resort. Sources such as OpenCode record the provider's
- * actual charge: theirs is only filled when it is $0 (see repriceCcusageCost).
- */
-const PRICE_TABLE_COST_SOURCES: ReadonlySet<string> = new Set(["claude", "codex"]);
-
-/**
  * Correct a ccusage cost with the CLI's freshly loaded price table. ccusage
  * runs `--offline` with the price list bundled in its release, so a model newer
  * than that bundle comes back as $0 (or, inside a mixed Codex day, as a token-
@@ -184,7 +175,10 @@ export function repriceCcusageCost(
 ): number {
   const known = model.length > 0 && model !== "unknown";
   if (!known) return ccusageCostUSD > 0 ? ccusageCostUSD : 0;
-  if (!PRICE_TABLE_COST_SOURCES.has(tool)) {
+  // Price-table sources (LIST_PRICE_TOOLS: Claude, Codex) derive their
+  // ccusage cost from a token price table, so a model newer than that table
+  // comes back $0; for them a family-tier guess is the last resort.
+  if (!LIST_PRICE_TOOLS.has(tool)) {
     // Agents that record their own charge write $0 for a run their ChatGPT /
     // Claude / Copilot subscription covered (Hermes "included", OpenCode, Pi
     // on an OAuth plan). Fill only that $0 from the table (strict lookup, no
@@ -261,6 +255,10 @@ export function splitDayCostByPrice<
   });
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 /**
  * Map one ccusage daily report (per-source `date` or aggregate `period`
  * variant) to leaderboard entries: one entry per day per model.
@@ -275,12 +273,14 @@ export function mapCcusageDaily(
 
   const entries: DailyUsageEntry[] = [];
   for (const rawDay of daily) {
-    const day = rawDay as Record<string, unknown>;
+    // One malformed entry must not take down the whole sync.
+    if (!isRecord(rawDay)) continue;
+    const day = rawDay;
     const date = (day.date ?? day.period) as string | undefined;
     if (typeof date !== "string" || !plausibleUsageDate(date, now)) continue;
 
     const breakdowns = Array.isArray(day.modelBreakdowns)
-      ? (day.modelBreakdowns as Record<string, unknown>[])
+      ? (day.modelBreakdowns as unknown[]).filter(isRecord)
       : [];
     const modelsMap =
       day.models && typeof day.models === "object" && !Array.isArray(day.models)
@@ -294,21 +294,29 @@ export function mapCcusageDaily(
       outputTokens: number;
       cacheCreationTokens: number;
       cacheReadTokens: number;
+      cacheCreation1hTokens?: number;
       costUSD: number;
     }>;
     if (breakdowns.length > 0) {
-      candidates = breakdowns.map((b) => ({
-        model: normalizeCcusageModelName(b.modelName),
-        inputTokens: norm(b.inputTokens),
-        outputTokens: norm(b.outputTokens),
-        cacheCreationTokens: norm(b.cacheCreationTokens),
-        cacheReadTokens: norm(b.cacheReadTokens),
-        costUSD: normCost(b.cost),
-      }));
+      candidates = breakdowns.map((b) => {
+        const cacheCreationTokens = norm(b.cacheCreationTokens);
+        // ccusage >= 20.1 reports 1-hour cache writes per model; they bill at
+        // a higher rate, so keep them for the price-table floor and the server.
+        const oneHour = Math.min(norm(b.cacheCreation1hTokens), cacheCreationTokens);
+        return {
+          model: normalizeCcusageModelName(b.modelName),
+          inputTokens: norm(b.inputTokens),
+          outputTokens: norm(b.outputTokens),
+          cacheCreationTokens,
+          cacheReadTokens: norm(b.cacheReadTokens),
+          ...(oneHour > 0 ? { cacheCreation1hTokens: oneHour } : {}),
+          costUSD: normCost(b.cost),
+        };
+      });
     } else if (modelsMap && Object.keys(modelsMap).length > 0) {
       // Codex-style: per-model tokens with only a day-level cost.
       // Attribute the cost proportionally to each model's tokens.
-      const partial = Object.entries(modelsMap).map(([model, m]) => ({
+      const partial = Object.entries(modelsMap).filter(([, m]) => isRecord(m)).map(([model, m]) => ({
         model: normalizeCcusageModelName(model),
         inputTokens: norm(m.inputTokens),
         outputTokens: norm(m.outputTokens),
@@ -365,7 +373,8 @@ export function mapCcusageSessions(json: unknown): SessionEntry[] {
   if (!Array.isArray(sessions)) return [];
   const out: SessionEntry[] = [];
   for (const raw of sessions) {
-    const s = raw as Record<string, unknown>;
+    if (!isRecord(raw)) continue;
+    const s = raw;
     const sessionId =
       typeof s.period === "string"
         ? s.period
@@ -417,7 +426,8 @@ export function mapCcusageBlocks(json: unknown): BlockEntry[] {
   if (!Array.isArray(blocks)) return [];
   const out: BlockEntry[] = [];
   for (const raw of blocks) {
-    const b = raw as Record<string, unknown>;
+    if (!isRecord(raw)) continue;
+    const b = raw;
     if (b.isGap === true) continue;
     if (typeof b.startTime !== "string") continue;
     const totalTokens = norm(b.totalTokens);
@@ -671,7 +681,7 @@ export function selectSourceEntries(
 ): DailyUsageEntry[] {
   if (source === "claude" && nativeReaderWon(native.claude))
     return native.claude.entries;
-  if (source === "codex") return ccusageEntries;
+  // Codex's native reader is diagnostics-only (see ccusageFallbackSources).
   return ccusageEntries;
 }
 
@@ -735,6 +745,9 @@ export function isRetryableCcusageFailure(err: unknown): boolean {
     signal?: string | null;
   };
   if (e.killed === true) return false; // our own timeout — deterministic
+  // Output over maxBuffer is just as deterministic: the same corpus overflows
+  // the same buffer again.
+  if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return false;
   return e.signal != null || typeof e.code === "string";
 }
 
@@ -1009,14 +1022,17 @@ export function selectAmpEntries(
  * with an undercount — and tokscale's SQLite rows on machines with no logs.
  */
 export function selectDevinEntries(
-  native: Pick<NativeCollectResult, "found" | "timedOut" | "entries">,
+  native: Pick<NativeCollectResult, "found" | "timedOut" | "entries" | "permissionDenied">,
   tokscaleEntries: DailyUsageEntry[],
 ): { native: DailyUsageEntry[]; tokscale: DailyUsageEntry[] } {
   // A reader that threw reports found:false + timedOut:true; it may well have
   // had logs, so treat it as found (send nothing) rather than as "no logs".
   if (native.found || native.timedOut === true) {
+    // A scan flagged only because some logs were unreadable still has every
+    // readable session's rows; keep them (the flag only guards fingerprints).
+    const partialButRead = native.found && native.permissionDenied !== undefined;
     return {
-      native: native.timedOut ? [] : native.entries,
+      native: native.timedOut && !partialButRead ? [] : native.entries,
       tokscale: tokscaleEntries.filter((e) => e.tool !== DEVIN_TOOL),
     };
   }
