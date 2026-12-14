@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { platform } from "node:os";
-import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline/promises";
 import pc from "picocolors";
@@ -28,8 +25,6 @@ import {
   apiBase,
   webBase,
   isTrustedWebUrl,
-  isOpenableUrl,
-  browserOpenCommand,
   RateLimitedError,
   redeemServerInstall,
   verifyUsage,
@@ -45,6 +40,7 @@ import {
   uninstallAutoSync,
 } from "./autosync.js";
 import { printBanner } from "./banner.js";
+import { openBrowser } from "./browser.js";
 import { LEGACY_COMMAND, PUBLIC_PRODUCT_NAME } from "./brand.js";
 import { daemonLoop } from "./daemon.js";
 import { collectAll, type ProgressFn } from "./collect.js";
@@ -150,14 +146,6 @@ function startProgress(): { onProgress: ProgressFn; stop: () => void } {
   };
 }
 
-function openBrowser(url: string): void {
-  // Never hand the OS opener anything but an http(s)/file URL — blocks javascript:/data:/
-  // custom-scheme URLs and leading-dash arg-injection a hostile server response could carry.
-  if (!isOpenableUrl(url)) return;
-  const [cmd, args] = browserOpenCommand(platform(), url);
-  spawn(cmd, args, { stdio: "ignore", detached: true }).unref();
-}
-
 /**
  * Ask a yes/no question. Pressing Enter takes `defaultYes`, so anything that
  * publishes or deletes must pass `false`: an accidental Enter then does nothing.
@@ -188,7 +176,7 @@ interface Flags {
   orgCode?: string;
 }
 
-/** Render the standalone local dashboard to the config dir and open it. */
+/** Save the local dashboard, print its location and open it on a desktop. */
 function showLocalDashboard(payload: SubmitPayload): void {
   const dir = defaultConfigDir();
   const file = writeLocalDashboard(
@@ -202,7 +190,9 @@ function showLocalDashboard(payload: SubmitPayload): void {
   console.log();
   console.log(`  Local dashboard: ${pc.cyan(fileUrl)}`);
   console.log(pc.dim("  Re-run `npx whoburnedmore --local` to refresh it. Nothing left your machine."));
-  if (process.stdout.isTTY) openBrowser(fileUrl);
+  if (!openBrowser(fileUrl) && process.stdout.isTTY) {
+    console.log(pc.dim("  To view this report elsewhere, copy the HTML file to a device with a browser."));
+  }
 }
 
 async function run(flags: Flags): Promise<void> {
@@ -300,7 +290,7 @@ async function run(flags: Flags): Promise<void> {
 
   if (flags.local) {
     // No usage numbers in the terminal here either — `--local` is fully offline,
-    // so it writes its OWN dashboard (an HTML file it opens in the browser) and
+    // so it writes its OWN dashboard (a standalone HTML file) and
     // points you there. Like the online command, the burn is reviewed in the
     // dashboard, never dumped into the terminal.
     showLocalDashboard(payload);
@@ -410,10 +400,9 @@ async function refreshCliTokenFromConfig(): Promise<{
 }
 
 /**
- * Interactive device sign-in. Returns a stored token immediately if present;
- * otherwise starts the device flow — prints the user code, opens the web verify
- * page, and polls until the signed-in user approves it — then persists and
- * returns the token. Returns null if it times out or the user never approves.
+ * Return a stored token or print a device code and poll for approval.
+ * The user can approve on another machine. Save the token on success and
+ * return null if sign-in fails or times out.
  * Only call this with a TTY; background runs must never reach it.
  */
 async function ensureSignedIn(): Promise<{ token: string; handle: string } | null> {
@@ -430,11 +419,18 @@ async function ensureSignedIn(): Promise<{ token: string; handle: string } | nul
 
   console.log();
   console.log(pc.bold("  Sign in to whoburnedmore to put your usage on the board."));
-  console.log(`  1. Opening ${pc.cyan(sanitizeServerText(dev.verifyUrl))} — or go there yourself.`);
+  const verifyUrl = pc.cyan(sanitizeServerText(dev.verifyUrl));
+  if (isTrustedWebUrl(dev.verifyUrl)) {
+    console.log(
+      openBrowser(dev.verifyUrl)
+        ? `  1. Opening ${verifyUrl} — or go there yourself.`
+        : `  1. Open ${verifyUrl} in a browser on any device.`,
+    );
+  } else {
+    console.log(pc.yellow("  The server returned an unexpected sign-in address."));
+    console.log(`  1. Open ${verifyUrl} only if you trust it.`);
+  }
   console.log(`  2. Approve this code: ${pc.bold(sanitizeServerText(dev.userCode))}`);
-  // Only auto-open a verify URL that's genuinely on our own web host (guards a
-  // hostile/MITM'd API response); otherwise the printed URL above is the fallback.
-  if (isTrustedWebUrl(dev.verifyUrl)) openBrowser(dev.verifyUrl);
   console.log(pc.dim("  Waiting for you to approve in the browser…"));
 
   const deadline = Date.now() + dev.expiresInSeconds * 1000;
@@ -578,11 +574,8 @@ async function submitSignedIn(
       );
     }
     if (isTrustedWebUrl(baseUrl)) {
-      // Only pop a browser for a person at a terminal; CI, pipes and
-      // redirected runs still get the address in the next-step lines below.
-      if (process.stdout.isTTY) {
+      if (openBrowser(baseUrl)) {
         console.log(pc.dim("  Opening your dashboard in your browser…"));
-        openBrowser(baseUrl);
       }
     } else {
       console.log(
@@ -634,6 +627,9 @@ async function submitFromBoundDevice(
   return submitSignedInUsage(token, payload);
 }
 
+const SYNC_INSTALL_HELP =
+  "  Could not set up background sync. Run `npx whoburnedmore install-sync` to retry or keep `npx whoburnedmore daemon` running.";
+
 /**
  * Post-submit housekeeping shared by both submit paths: heal-on-run reconcile of
  * the background sync (install if absent, repair if drifted) and the one-line
@@ -668,8 +664,8 @@ function afterSubmitChores(flags: Flags): void {
     optedOut
       ? pc.dim("  Background sync is off. Re-run anytime to update your page, or `npx whoburnedmore install-sync` to turn it back on.")
       : autoSyncInstalled()
-      ? pc.dim("  Background sync is on — your page updates automatically every 15 min (`npx whoburnedmore uninstall-sync` to stop).")
-      : pc.dim("  Re-run anytime to update your page."),
+        ? pc.dim(`  Background sync is configured to run every ${syncIntervalLabel()} (\`npx whoburnedmore uninstall-sync\` to stop).`)
+        : pc.dim(SYNC_INSTALL_HELP),
   );
 }
 
@@ -740,7 +736,7 @@ async function linkServerInstall(token: string | undefined): Promise<void> {
       console.log(pc.dim("  Background sync is already configured."));
     }
   } catch {
-    console.log(pc.dim("  Linked, but background sync could not be installed automatically. Run `npx whoburnedmore install-sync` to retry."));
+    console.log(pc.dim(SYNC_INSTALL_HELP));
   }
 
   console.log(`  Profile: ${sanitizeServerText(linked.profileUrl)}`);
@@ -1164,10 +1160,10 @@ function printHelp(): void {
   ${pc.bold(PUBLIC_PRODUCT_NAME)} — who burned more tokens, you or them?
 
   ${pc.bold("usage")}
-    npx ${LEGACY_COMMAND}              sign in, burn + land on the public leaderboard, open your dashboard
+    npx ${LEGACY_COMMAND}              sign in, submit to the leaderboard, get your dashboard link
     npx ${LEGACY_COMMAND} --board=CODE compare with friends — sign in and join their board
     npx ${LEGACY_COMMAND} --org=SLUG --pass=CODE  join your organization's board (companies/hackathons)
-    npx ${LEGACY_COMMAND} --local      build the dashboard on your machine and open it (offline)
+    npx ${LEGACY_COMMAND} --local      build an offline HTML dashboard on this machine
     npx ${LEGACY_COMMAND} --dry-run    print exactly what would be sent, send nothing
     npx ${LEGACY_COMMAND} --no-submit  collect locally, send nothing (no dashboard)
     npx ${LEGACY_COMMAND} link                link this server/VM (prompts for a one-time code)
@@ -1180,7 +1176,7 @@ function printHelp(): void {
     npx ${LEGACY_COMMAND} uninstall-sync   turn off the background sync
     npx ${LEGACY_COMMAND} install-sync     turn it back on after uninstalling
 
-  Your first run signs you in (we open a page, you approve a short code) and binds
+  Your first run signs you in (open the link and approve a short code) and binds
   this machine to your account — your usage lands on the leaderboard under your
   handle. Background sync is on by default: your page then refreshes automatically
   every 15 min (\`uninstall-sync\` to stop); run \`private\`/\`remove\` to pull it. Only
@@ -1189,12 +1185,12 @@ function printHelp(): void {
   your machine at all.
 
   ${pc.bold("servers & VMs")}
-    Generate a one-time \`link\` command from your profile on ${PUBLIC_PRODUCT_NAME}.com and
-    run it inside the VM to bind that machine to your account. On a persistent VM
-    background sync uses cron or a systemd user timer automatically; in a container
-    or any host without a scheduler, run \`${LEGACY_COMMAND} daemon\` under your process
-    manager instead. Set WHOBURNEDMORE_CONFIG_DIR to a persistent path so the
-    machine identity survives restarts. See docs/SERVER-VM-SETUP.md.
+    Over SSH or on headless Linux, open the printed link on another device.
+    You can also run \`npx ${LEGACY_COMMAND} link\` and paste a code from your profile.
+    Check \`npx ${LEGACY_COMMAND} status\` after 15 minutes to confirm uploads continue.
+    Without cron or a systemd user timer, run \`npx ${LEGACY_COMMAND} daemon\` under
+    a process manager. Set WHOBURNEDMORE_CONFIG_DIR to a persistent path so
+    the machine identity survives restarts.
 `);
 }
 

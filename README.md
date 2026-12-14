@@ -18,9 +18,9 @@ Copilot, Cursor, Devin, Zed, Kiro and 40+ more, via [ccusage](https://github.com
 the tokens and estimated cost, and **submits your daily totals to the whoburnedmore.com
 server** so you land on the public leaderboard and get a shareable dashboard.
 
-Your **first run signs you in** — the CLI opens a page and you approve a short code — then
+Your **first run signs you in**. Approve the short code at the printed link. The CLI then
 binds this machine to your account so your usage lands on the leaderboard under your handle.
-(Prefer to stay fully offline? `--local` never signs in and never uploads.)
+(Prefer to stay offline? Use `--local` and decline the optional publish prompt.)
 
 ### What leaves your machine
 
@@ -62,14 +62,17 @@ use that agent. If the numbers are right locally but your page is stale, run
 
 ## Commands
 
+On a local desktop, the CLI opens links and reports for you. In a
+[remote terminal](#remote-vms-and-ssh), it prints the link or file location instead.
+
 ```
-npx whoburnedmore                sign in, submit, land on the leaderboard, open your dashboard
+npx whoburnedmore                sign in, submit to the leaderboard, get your dashboard link
 npx whoburnedmore --board=CODE   compare with friends — sign in and join their board
 npx whoburnedmore --org=SLUG     submit to your organization's board (companies/hackathons)
 npx whoburnedmore --local        build the dashboard locally and open it (offline, no upload)
 npx whoburnedmore --dry-run      print exactly what would be sent, send nothing
 npx whoburnedmore --no-submit    collect locally, send nothing
-npx whoburnedmore link --token=TOKEN  bind a server/VM to your account (token from your profile)
+npx whoburnedmore link           bind a server/VM to your account (paste the one-time code from your profile)
 npx whoburnedmore daemon         keep syncing in the foreground (containers with no scheduler)
 npx whoburnedmore private        hide your dashboard from the leaderboard
 npx whoburnedmore public         put it back
@@ -86,6 +89,22 @@ the exact CLI version that installed it, with npm lifecycle scripts disabled.
 Run an updated CLI in the foreground to repair the job and advance its version;
 background jobs do not automatically download a newer release. The server endpoint is
 overridable with `WHOBURNEDMORE_API`.
+
+### Remote VMs and SSH
+
+Run `npx whoburnedmore` in the VM's terminal. Over SSH or on Linux without an X11
+or Wayland display, the CLI skips the browser launch. Open the printed sign-in link
+on your laptop or phone and approve the code. Leave the terminal running until it
+prints your dashboard link. For `--local`, copy the generated HTML file from the
+VM to view it elsewhere. Set `BROWSER=none` to skip automatic opening on any desktop.
+
+Sync runs **every 15 minutes** while the VM and its scheduler are running. On Linux
+the CLI tries cron, then a systemd user timer. Run `npx whoburnedmore status` after
+a scheduled interval and check that **Last sync** advanced without a manual upload.
+If there is no scheduler, run `npx whoburnedmore daemon` under a process manager
+after signing in. The daemon stops syncing when it exits.
+
+### Windows
 
 On Windows, sync runs while you are signed in using a windowless Windows Script
 Host launcher. It keeps your normal user/network access and writes output and exit
