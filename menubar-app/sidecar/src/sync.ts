@@ -47,7 +47,7 @@ import {
   type SlowTier,
 } from "./collector.js";
 
-const SIDECAR_CLI_VERSION = "burnbar-0.8.8";
+const SIDECAR_CLI_VERSION = "burnbar-0.8.9";
 
 function syncConfig(env: NodeJS.ProcessEnv) {
   return loadConfig(env.WHOBURNEDMORE_CONFIG_DIR);
@@ -186,6 +186,8 @@ export interface SyncOptions {
   /** In-process callers (watch mode) capture output instead of stdout and
    *  receive the exit status as the return value; process.exitCode is untouched. */
   print?: (line: string) => void;
+  /** Checked after collection, right before upload. False → `cancelled`. */
+  shouldSubmit?: () => boolean;
 }
 
 /**
@@ -269,6 +271,10 @@ export async function runSync(options: SyncOptions = {}): Promise<number> {
   }
 
   const payload = await buildSyncPayload(env, payloadOptions);
+  if (options.shouldSubmit && !options.shouldSubmit()) {
+    print(JSON.stringify({ error: "cancelled" }));
+    return finish(5);
+  }
   if (payload.entries.length === 0) {
     print(JSON.stringify({ error: "no-usage" }));
     return finish(4);

@@ -428,6 +428,7 @@ final class AppModel: ObservableObject {
             Task { await refreshLeaderboard() }
         } else {
             syncGeneration += 1
+            sidecar.cancelSyncs()
             if activeSyncProcess?.isRunning == true { activeSyncProcess?.terminate() }
             activeSyncProcess = nil
             wbmState = WbmClient.accountStateForDisabledSync()
@@ -681,7 +682,9 @@ final class AppModel: ObservableObject {
         p.qualityOfService = .utility
         let output = Pipe()
         p.standardOutput = output
-        p.standardError = output
+        // stderr carries diagnostics only. Mixing it into stdout would break
+        // the exact JSON match on the result below.
+        p.standardError = FileHandle.nullDevice
 
         let result: (ok: Bool, message: String?) = await withCheckedContinuation { continuation in
             p.terminationHandler = { finished in
@@ -734,11 +737,18 @@ final class AppModel: ObservableObject {
         // network error message that merely mentions "unauthorized" must not
         // sign the user out.
         struct Failure: Decodable { let error: String? }
-        let code = output.data(using: .utf8).flatMap { try? JSONDecoder().decode(Failure.self, from: $0) }?.error
+        let decode = { (text: Substring) in
+            text.data(using: .utf8).flatMap { try? JSONDecoder().decode(Failure.self, from: $0) }?.error
+        }
+        // The whole output is one JSON object; tolerate a stray leading line
+        // by falling back to the last line.
+        let code = decode(Substring(output))
+            ?? output.split(separator: "\n").last.flatMap { decode($0) }
         switch code {
         case "unauthorized": return ("sign-in expired", true)
         case "not-connected": return ("connect your account", false)
         case "no-usage": return ("no usage found", false)
+        case "cancelled": return ("sync is off", false)
         default: return ("upload failed", false)
         }
     }

@@ -153,6 +153,8 @@ export function cacheTimeZone(): string {
  */
 interface ResidentEntry {
   version: number;
+  /** Zone the resident rows' local days were bucketed in (fixed at load). */
+  tz: string;
   maxBytes: number;
   files: Record<string, CachedFile<unknown>>;
   dirty: boolean;
@@ -174,6 +176,9 @@ export function flushResidentCaches(): void {
   for (const [path, entry] of resident) {
     if (!entry.dirty) continue;
     entry.dirty = false;
+    // Rows bucketed in a zone the machine has since left must not be stamped
+    // with the new zone; the next load (a miss below) rebuilds them instead.
+    if (entry.tz !== cacheTimeZone()) continue;
     writeCacheFile(path, entry.version, entry.files, entry.maxBytes);
   }
 }
@@ -192,10 +197,13 @@ async function loadCache<T>(
   maxBytes: number,
 ): Promise<Record<string, CachedFile<T>>> {
   if (residentFlushMs !== null) {
+    const tz = cacheTimeZone();
     const hit = resident.get(path);
-    if (hit && hit.version === version) return hit.files as Record<string, CachedFile<T>>;
+    // Same invalidation as the disk cache: a timezone change orphans every
+    // row's local day, so a resident hit must match the current zone too.
+    if (hit && hit.version === version && hit.tz === tz) return hit.files as Record<string, CachedFile<T>>;
     const files = await loadCacheFile<T>(path, version, maxBytes);
-    resident.set(path, { version, maxBytes, files: files as Record<string, CachedFile<unknown>>, dirty: false });
+    resident.set(path, { version, tz, maxBytes, files: files as Record<string, CachedFile<unknown>>, dirty: false });
     return files;
   }
   return loadCacheFile<T>(path, version, maxBytes);
@@ -208,7 +216,10 @@ function saveCache<T>(
   maxBytes: number,
 ): void {
   if (residentFlushMs !== null) {
-    resident.set(path, { version, maxBytes, files: files as Record<string, CachedFile<unknown>>, dirty: true });
+    // Keep the zone the rows were loaded under: a save after a zone change
+    // must not relabel old-zone rows as current.
+    const tz = resident.get(path)?.tz ?? cacheTimeZone();
+    resident.set(path, { version, tz, maxBytes, files: files as Record<string, CachedFile<unknown>>, dirty: true });
     return;
   }
   writeCacheFile(path, version, files, maxBytes);

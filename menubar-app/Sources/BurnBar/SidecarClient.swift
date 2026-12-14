@@ -80,6 +80,11 @@ final class SidecarClient {
         }
     }
 
+    /// Sync was turned off: stop queued or collecting syncs before they upload.
+    func cancelSyncs() {
+        try? stdinPipe?.fileHandleForWriting.write(contentsOf: Data("{\"cmd\":\"cancelSync\"}\n".utf8))
+    }
+
     private func failPendingSyncs() {
         let waiting = pendingSyncs
         pendingSyncs.removeAll()

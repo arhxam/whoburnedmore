@@ -563,3 +563,50 @@ describe("resident parse caches (BurnBar watch sidecar)", () => {
     }
   });
 });
+
+describe("resident parse caches and timezone changes", () => {
+  it("rebuilds after a timezone change and never stamps old-zone rows with the new zone", async () => {
+    const { enableResidentCaches, flushResidentCaches, resetResidentCachesForTests } = await import(
+      "../src/native/file-cache.js"
+    );
+    const previousTz = process.env.TZ;
+    const dir = await mkdtemp(join(tmpdir(), "wbm-resident-tz-"));
+    const cachePath = join(dir, "cache.json");
+    const a = join(dir, "a.txt");
+    await writeFile(a, "1");
+    let parses = 0;
+    const read = () =>
+      readFilesWithCache<string>({
+        files: [a],
+        cachePath,
+        version: 1,
+        parseFile: (content) => {
+          parses += 1;
+          return [content];
+        },
+        deadline: Date.now() + 60_000,
+      });
+    process.env.TZ = "UTC";
+    enableResidentCaches({ flushIntervalMs: 3_600_000 });
+    try {
+      await read();
+      await read();
+      expect(parses).toBe(1);
+      process.env.TZ = "America/New_York";
+      // A pass that saves after the zone changed keeps its rows' original zone,
+      // so the flush must not write them labelled as America/New_York.
+      flushResidentCaches();
+      await expect(stat(cachePath)).rejects.toThrow();
+      await read();
+      expect(parses).toBe(2);
+      flushResidentCaches();
+      const disk = JSON.parse(await readFile(cachePath, "utf8"));
+      expect(disk.tz).toBe("America/New_York");
+    } finally {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+      resetResidentCachesForTests();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

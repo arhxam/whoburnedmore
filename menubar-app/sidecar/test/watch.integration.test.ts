@@ -634,6 +634,8 @@ else process.stdout.write(JSON.stringify(empty));
       BURNBAR_WATCH_RESCAN_MS: "600000",
       BURNBAR_NATIVE_POLL_MS: "600000",
       WHOBURNEDMORE_CONFIG_DIR: join(syncRoot, "no-config"),
+      // Never reach production, even if a regression skips the cancel check.
+      WHOBURNEDMORE_API: "http://127.0.0.1:9",
       WHOBURNEDMORE_PRICING_OFFLINE: "1",
       HOME: syncRoot,
     };
@@ -659,6 +661,23 @@ else process.stdout.write(JSON.stringify(empty));
     expect(result.id).toBe("s1");
     expect(result.code).toBe(3);
     expect(JSON.parse(result.output)).toEqual({ error: "not-connected" });
+
+    // A sync queued before "sync turned off" must never upload: give it a
+    // token so it would otherwise reach the submit step.
+    mkdirSync(join(syncRoot, "no-config"), { recursive: true });
+    writeFileSync(join(syncRoot, "no-config", "config.json"), JSON.stringify({ cliToken: "t".repeat(32) }));
+    child.stdin!.write(
+      JSON.stringify({ cmd: "sync", id: "s2", nativeOnly: true }) + "\n" +
+      JSON.stringify({ cmd: "cancelSync" }) + "\n",
+    );
+    await waitFor(
+      () => events.some((e) => e.type === "syncResult" && e.id === "s2"),
+      30_000,
+      "cancelled sync result",
+    );
+    const cancelled = events.find((e) => e.type === "syncResult" && e.id === "s2") as Extract<Event, { type: "syncResult" }>;
+    expect(cancelled.code).toBe(5);
+    expect(JSON.parse(cancelled.output)).toEqual({ error: "cancelled" });
 
     child.stdin!.write(JSON.stringify({ cmd: "quit" }) + "\n");
     await new Promise<void>((resolve) => child!.once("exit", () => resolve()));
