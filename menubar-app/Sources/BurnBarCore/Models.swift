@@ -49,7 +49,7 @@ public struct Summary: Codable, Equatable, Sendable {
     public let topModelsToday: [ModelBreakdown]
     public let toolsFound: [String]
     public let partial: Bool
-    /// v2: top sessions of the local day (optional — older sidecars omit it).
+    /// v2: top sessions of the UTC day (optional — older sidecars omit it).
     public let sessionsToday: [SessionToday]?
 
     public init(
@@ -273,9 +273,11 @@ public struct WbmLeaderboardEntry: Decodable, Equatable, Identifiable, Sendable 
 
 public struct WbmLeaderboard: Decodable, Equatable, Sendable {
     public let period: String
+    public let generatedAt: String?
     public let rows: [WbmLeaderboardEntry]
 
-    public init(period: String, rows: [WbmLeaderboardEntry]) {
+    public init(period: String, rows: [WbmLeaderboardEntry], generatedAt: String? = nil) {
+        self.generatedAt = generatedAt
         self.period = period
         self.rows = rows
     }
@@ -341,6 +343,18 @@ public struct WbmProfile: Equatable, Sendable {
     public let totalTokens: Int?
     public let leaderboardContext: [WbmLeaderboardEntry]
     public let dailyLeader: WbmLeaderboardEntry?
+    public let boardGeneratedAt: String?
+
+    /// The API emits UTC ISO timestamps. Rank changes across competitions
+    /// or account changes are not overtakes.
+    public func wasOvertaken(since previous: WbmProfile) -> Bool {
+        guard let current = boardGeneratedAt, let earlier = previous.boardGeneratedAt,
+              current.count >= 10, earlier.count >= 10, current > earlier,
+              current.prefix(10) == earlier.prefix(10),
+              handle.lowercased() == previous.handle.lowercased(),
+              let rank = dailyRank, let oldRank = previous.dailyRank else { return false }
+        return rank > oldRank
+    }
 
     public init(
         handle: String,
@@ -349,7 +363,8 @@ public struct WbmProfile: Equatable, Sendable {
         weeklyRank: Int?,
         totalTokens: Int?,
         leaderboardContext: [WbmLeaderboardEntry] = [],
-        dailyLeader: WbmLeaderboardEntry? = nil
+        dailyLeader: WbmLeaderboardEntry? = nil,
+        boardGeneratedAt: String? = nil
     ) {
         self.handle = handle
         self.rank = rank
@@ -358,11 +373,13 @@ public struct WbmProfile: Equatable, Sendable {
         self.totalTokens = totalTokens
         self.leaderboardContext = leaderboardContext
         self.dailyLeader = dailyLeader
+        self.boardGeneratedAt = boardGeneratedAt
     }
 
     public func withLeaderboardContext(
         _ context: [WbmLeaderboardEntry],
-        dailyLeader: WbmLeaderboardEntry?
+        dailyLeader: WbmLeaderboardEntry?,
+        generatedAt: String? = nil
     ) -> WbmProfile {
         WbmProfile(
             handle: handle,
@@ -371,7 +388,8 @@ public struct WbmProfile: Equatable, Sendable {
             weeklyRank: weeklyRank,
             totalTokens: totalTokens,
             leaderboardContext: context,
-            dailyLeader: dailyLeader
+            dailyLeader: dailyLeader,
+            boardGeneratedAt: generatedAt
         )
     }
 

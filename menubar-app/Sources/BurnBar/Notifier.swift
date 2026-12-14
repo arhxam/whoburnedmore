@@ -52,14 +52,14 @@ final class Notifier {
     func deliverOvertaken(newRank: Int) {
         let content = UNMutableNotificationContent()
         content.title = "You've been overtaken 🏃"
-        content.body = "You're now #\(newRank) on today's whoburnedmore board."
+        content.body = "You're now #\(newRank) on the UTC daily leaderboard."
         push(content, id: "overtaken-\(newRank)")
     }
 
     func deliverDigest(tokens: Int, costUSD: Double, dailyRank: Int?) {
         let content = UNMutableNotificationContent()
         content.title = "Today's burn: \(Formatters.compactTokens(tokens))"
-        content.body = dailyRank.map { "\(Formatters.usd(costUSD)) · #\($0) on today's board." }
+        content.body = dailyRank.map { "\(Formatters.usd(costUSD)) · #\($0) on the UTC daily board." }
             ?? "\(Formatters.usd(costUSD)) across your tools."
         push(content, id: "digest")
     }

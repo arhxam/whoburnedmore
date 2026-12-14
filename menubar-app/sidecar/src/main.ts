@@ -16,13 +16,14 @@
  *      envs (CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME).
  */
 import { readCodexLimits } from "./codex-limits.js";
-import { claudeSessionNames, collectNativeTier, collectSlowTier, mergeTiers, terminateCollectorProcesses } from "./collector.js";
+import { UtcUsage } from "./utc-usage.js";
+import { burnbarCacheDir, claudeSessionNames, collectNativeTier, collectSlowTier, mergeTiers, terminateCollectorProcesses } from "./collector.js";
 import { fetchCursorLimits } from "./cursor-limits.js";
 import { summarize } from "./summarize.js";
 import { runSync } from "./sync.js";
 import { runWatch } from "./watch.js";
 
-const VERSION = "0.8.7";
+const VERSION = "0.8.8";
 
 async function snapshot(): Promise<void> {
   const [native, slow] = await Promise.all([
@@ -36,7 +37,7 @@ async function snapshot(): Promise<void> {
   const toolsFound = [...new Set([...native.toolsFound, ...(slow?.toolsFound ?? [])])];
   console.log(
     JSON.stringify(
-      summarize(entries, toolsFound, native.partial, new Date(), slow?.sessions ?? [], claudeSessionNames()),
+      summarize(entries, toolsFound, native.partial, new Date(), slow?.sessions ?? [], claudeSessionNames(), new UtcUsage(burnbarCacheDir())),
       null,
       2,
     ),
