@@ -55,7 +55,16 @@ afterEach(async () => {
 
 describe("collectAll resilience", () => {
   it("still returns other tools' usage when an optional reader throws", async () => {
-    const result = await collectAll(undefined, { offline: true });
+    const onProgress = vi.fn();
+    const result = await collectAll(onProgress, { offline: true });
+    const progress = onProgress.mock.calls;
+    expect(progress.length).toBeGreaterThan(1);
+    const [completed, total] = progress[progress.length - 1];
+    expect(completed).toBe(total);
+    for (const [done, stageTotal] of progress) {
+      expect(stageTotal).toBe(total);
+      expect(done).toBeLessThanOrEqual(total);
+    }
     expect(result.toolsFound).toContain("claude");
     expect(result.toolsFound).not.toContain("cline");
     expect(result.toolsFound).not.toContain("continue");
