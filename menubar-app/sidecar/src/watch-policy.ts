@@ -7,6 +7,7 @@ function envInterval(env: NodeJS.ProcessEnv, name: string, fallback: number): nu
 
 export const DEFAULT_WATCH_INTERVALS = {
   debounceMs: 1_500,
+  minCollectGapMs: 3_000,
   slowMs: 5 * 60_000,
   watchRescanMs: 60_000,
   nativePollMs: 30_000,
@@ -16,6 +17,7 @@ export const DEFAULT_WATCH_INTERVALS = {
 
 export interface WatchIntervals {
   debounceMs: number;
+  minCollectGapMs: number;
   slowMs: number;
   watchRescanMs: number;
   nativePollMs: number;
@@ -26,6 +28,11 @@ export interface WatchIntervals {
 export function watchIntervals(env: NodeJS.ProcessEnv = process.env): WatchIntervals {
   return {
     debounceMs: envInterval(env, "BURNBAR_DEBOUNCE_MS", DEFAULT_WATCH_INTERVALS.debounceMs),
+    minCollectGapMs: envInterval(
+      env,
+      "BURNBAR_MIN_COLLECT_GAP_MS",
+      DEFAULT_WATCH_INTERVALS.minCollectGapMs,
+    ),
     slowMs: envInterval(env, "BURNBAR_SLOW_INTERVAL_MS", DEFAULT_WATCH_INTERVALS.slowMs),
     watchRescanMs: envInterval(
       env,

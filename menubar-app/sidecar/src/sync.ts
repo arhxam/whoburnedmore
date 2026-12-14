@@ -47,7 +47,7 @@ import {
   type SlowTier,
 } from "./collector.js";
 
-const SIDECAR_CLI_VERSION = "burnbar-0.8.6";
+const SIDECAR_CLI_VERSION = "burnbar-0.8.7";
 
 function syncConfig(env: NodeJS.ProcessEnv) {
   return loadConfig(env.WHOBURNEDMORE_CONFIG_DIR);
@@ -85,14 +85,21 @@ export function withholdIncompleteClaude(
  *  both the real submit and `--dry-run` (so the dry-run count is honest). */
 export async function buildSyncPayload(
   env: NodeJS.ProcessEnv = process.env,
-  options: { nativeOnly?: boolean } = {},
+  options: {
+    nativeOnly?: boolean;
+    /** A native tier the resident watch sidecar collected moments ago. Live
+     *  syncs reuse it instead of collecting again in a cold process. */
+    native?: NativeTier;
+    /** Reuse a Codex proof pass this recent (resident watch mode only). */
+    proofMaxAgeMs?: number;
+  } = {},
 ): Promise<SubmitPayload> {
   // Automatic live updates run up to twice a minute. Their watched providers
   // are already covered by the fast native tier, so do not repeatedly launch
   // the multi-source ccusage/network collector. Explicit Sync now keeps the
   // full tier below for long-tail completeness.
   const [native, slow] = await Promise.all([
-    collectNativeTier(env),
+    options.native ? Promise.resolve(options.native) : collectNativeTier(env),
     options.nativeOnly
       ? Promise.resolve(null)
       : collectSlowTier(env).catch(() => null),
@@ -113,9 +120,7 @@ export async function buildSyncPayload(
   // reconstructs exactly what the legacy parser would have submitted, allowing
   // the API to compare-and-swap only matching overcounted scopes. This runs on
   // explicit sync, not BurnBar's frequent watch snapshots.
-  const nativeCodexProof = await collectCodexNative(env, {
-    cachePath: join(burnbarCacheDir(env), "native-cache-codex-proof.json"),
-  }).catch(() => ({ entries: [], found: false, filesScanned: 0, timedOut: true }));
+  const nativeCodexProof = await codexProof(env, options.proofMaxAgeMs ?? 0);
   const replayCorrection =
     entries.length === mergedEntries.length && cappedEntries.length === entries.length
       ? codexReplayCorrectionMetadata(
@@ -149,10 +154,38 @@ export async function buildSyncPayload(
   return payload;
 }
 
+type CodexProof = Awaited<ReturnType<typeof collectCodexNative>>;
+let lastProof: { at: number; key: string; value: CodexProof } | null = null;
+
+/**
+ * The legacy-parser proof only lets the API lower matching overcounted Codex
+ * scopes (compare-and-swap), so a proof a few minutes old is harmless: at worst
+ * a scope does not match and nothing changes. Live syncs in the resident watch
+ * sidecar reuse one for up to `maxAgeMs` instead of streaming every large
+ * active rollout again; explicit syncs pass 0 and always recompute.
+ */
+async function codexProof(env: NodeJS.ProcessEnv, maxAgeMs: number): Promise<CodexProof> {
+  const cachePath = join(burnbarCacheDir(env), "native-cache-codex-proof.json");
+  if (maxAgeMs > 0 && lastProof && lastProof.key === cachePath && Date.now() - lastProof.at < maxAgeMs) {
+    return lastProof.value;
+  }
+  const value: CodexProof = await collectCodexNative(env, { cachePath }).catch(
+    () => ({ entries: [], found: false, filesScanned: 0, timedOut: true }),
+  );
+  if (!value.timedOut) lastProof = { at: Date.now(), key: cachePath, value };
+  return value;
+}
+
 export interface SyncOptions {
   dryRun?: boolean;
   nativeOnly?: boolean;
   env?: NodeJS.ProcessEnv;
+  /** See buildSyncPayload. */
+  native?: NativeTier;
+  proofMaxAgeMs?: number;
+  /** In-process callers (watch mode) capture output instead of stdout and
+   *  receive the exit status as the return value; process.exitCode is untouched. */
+  print?: (line: string) => void;
 }
 
 /**
@@ -187,13 +220,23 @@ async function submitWithRefresh(
  * or submit it and print a compact result. Never throws — every failure path
  * prints a JSON error object and sets `process.exitCode` instead.
  */
-export async function runSync(options: SyncOptions = {}): Promise<void> {
+export async function runSync(options: SyncOptions = {}): Promise<number> {
   const env = options.env ?? process.env;
+  const print = options.print ?? ((line: string) => console.log(line));
+  const finish = (code: number): number => {
+    if (!options.print && code !== 0) process.exitCode = code;
+    return code;
+  };
+  const payloadOptions = {
+    nativeOnly: options.nativeOnly,
+    native: options.native,
+    proofMaxAgeMs: options.proofMaxAgeMs,
+  };
   const cfg = syncConfig(env);
 
   if (options.dryRun) {
-    const payload = await buildSyncPayload(env, { nativeOnly: options.nativeOnly });
-    console.log(
+    const payload = await buildSyncPayload(env, payloadOptions);
+    print(
       JSON.stringify(
         {
           dryRun: true,
@@ -205,7 +248,7 @@ export async function runSync(options: SyncOptions = {}): Promise<void> {
         2,
       ),
     );
-    return;
+    return 0;
   }
 
   const configDir = env.WHOBURNEDMORE_CONFIG_DIR;
@@ -221,16 +264,14 @@ export async function runSync(options: SyncOptions = {}): Promise<void> {
   }
 
   if (!token) {
-    console.log(JSON.stringify({ error: "not-connected" }));
-    process.exitCode = 3;
-    return;
+    print(JSON.stringify({ error: "not-connected" }));
+    return finish(3);
   }
 
-  const payload = await buildSyncPayload(env, { nativeOnly: options.nativeOnly });
+  const payload = await buildSyncPayload(env, payloadOptions);
   if (payload.entries.length === 0) {
-    console.log(JSON.stringify({ error: "no-usage" }));
-    process.exitCode = 4;
-    return;
+    print(JSON.stringify({ error: "no-usage" }));
+    return finish(4);
   }
 
   let result: SubmitResponse;
@@ -250,13 +291,11 @@ export async function runSync(options: SyncOptions = {}): Promise<void> {
       } catch {
         /* best-effort — still report that the sign-in is dead */
       }
-      console.log(JSON.stringify({ error: "unauthorized" }));
-      process.exitCode = 3;
-      return;
+      print(JSON.stringify({ error: "unauthorized" }));
+      return finish(3);
     }
-    console.log(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
-    process.exitCode = 1;
-    return;
+    print(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    return finish(1);
   }
 
   try {
@@ -265,7 +304,7 @@ export async function runSync(options: SyncOptions = {}): Promise<void> {
     /* best-effort — never fail an already-good submit over a freshness stamp */
   }
 
-  console.log(
+  print(
     JSON.stringify(
       {
         rank: result.rank,
@@ -277,4 +316,5 @@ export async function runSync(options: SyncOptions = {}): Promise<void> {
       2,
     ),
   );
+  return 0;
 }

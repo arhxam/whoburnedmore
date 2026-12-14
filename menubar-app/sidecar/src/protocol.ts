@@ -93,7 +93,10 @@ export type Event =
       percent: number;
     }
   | { type: "status"; collecting: boolean; lastFullCollectAt: string | null; error?: string }
-  | { type: "heartbeat"; ts: string };
+  | { type: "heartbeat"; ts: string }
+  /** Reply to a stdin {"cmd":"sync","id":...}: the same exit status and JSON
+   *  output the one-shot `sync` command would have produced. */
+  | { type: "syncResult"; id: string; code: number; output: string };
 
 export const PROTOCOL_VERSION = "1";
 

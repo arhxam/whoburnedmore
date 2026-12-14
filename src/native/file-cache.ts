@@ -140,7 +140,81 @@ export function cacheTimeZone(): string {
   }
 }
 
+/**
+ * Resident mode (BurnBar's long-running watch sidecar only; the CLI never
+ * enables it). A live collect runs every few seconds while an agent writes, and
+ * the parse cache of a heavy user is 10+ MB: deserializing and rewriting it on
+ * every collect cost about a fifth of a CPU core. In resident mode the parsed
+ * cache stays in memory after the first load, saves only mark it dirty, and the
+ * file is written at most once per flush interval and at shutdown.
+ *
+ * Cached items are treated as immutable by every reader (they are copied into
+ * fresh accumulators), so sharing them between collects is safe.
+ */
+interface ResidentEntry {
+  version: number;
+  maxBytes: number;
+  files: Record<string, CachedFile<unknown>>;
+  dirty: boolean;
+}
+
+let residentFlushMs: number | null = null;
+const resident = new Map<string, ResidentEntry>();
+let residentTimer: ReturnType<typeof setInterval> | null = null;
+
+export function enableResidentCaches(options: { flushIntervalMs?: number } = {}): void {
+  residentFlushMs = Math.max(1_000, options.flushIntervalMs ?? 60_000);
+  if (residentTimer) clearInterval(residentTimer);
+  residentTimer = setInterval(flushResidentCaches, residentFlushMs);
+  residentTimer.unref?.();
+}
+
+/** Write every dirty resident cache to disk now (timer tick and shutdown). */
+export function flushResidentCaches(): void {
+  for (const [path, entry] of resident) {
+    if (!entry.dirty) continue;
+    entry.dirty = false;
+    writeCacheFile(path, entry.version, entry.files, entry.maxBytes);
+  }
+}
+
+/** Test hook: forget resident state and return to disk-only mode. */
+export function resetResidentCachesForTests(): void {
+  if (residentTimer) clearInterval(residentTimer);
+  residentTimer = null;
+  residentFlushMs = null;
+  resident.clear();
+}
+
 async function loadCache<T>(
+  path: string,
+  version: number,
+  maxBytes: number,
+): Promise<Record<string, CachedFile<T>>> {
+  if (residentFlushMs !== null) {
+    const hit = resident.get(path);
+    if (hit && hit.version === version) return hit.files as Record<string, CachedFile<T>>;
+    const files = await loadCacheFile<T>(path, version, maxBytes);
+    resident.set(path, { version, maxBytes, files: files as Record<string, CachedFile<unknown>>, dirty: false });
+    return files;
+  }
+  return loadCacheFile<T>(path, version, maxBytes);
+}
+
+function saveCache<T>(
+  path: string,
+  version: number,
+  files: Record<string, CachedFile<T>>,
+  maxBytes: number,
+): void {
+  if (residentFlushMs !== null) {
+    resident.set(path, { version, maxBytes, files: files as Record<string, CachedFile<unknown>>, dirty: true });
+    return;
+  }
+  writeCacheFile(path, version, files, maxBytes);
+}
+
+async function loadCacheFile<T>(
   path: string,
   version: number,
   maxBytes: number,
@@ -161,7 +235,7 @@ async function loadCache<T>(
   return {};
 }
 
-function saveCache<T>(
+function writeCacheFile<T>(
   path: string,
   version: number,
   files: Record<string, CachedFile<T>>,

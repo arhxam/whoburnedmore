@@ -14,7 +14,7 @@
  */
 import { execFile, type ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, setPriority } from "node:os";
 import { join } from "node:path";
 
 import type { DailyUsageEntry, SessionEntry } from "../../../src/shared.js";
@@ -74,9 +74,12 @@ function fastCodexCacheKey(env: NodeJS.ProcessEnv, command: CcusageCommand | nul
   return JSON.stringify([command, resolveCodexSessionsDirs(env)]);
 }
 
+/** The replay-aware Codex parser rereads the whole session archive (GBs for a
+ * heavy user, seconds of CPU on several cores). While Codex is writing, the
+ * live tier reruns it at most once a minute; explicit refreshes force it. */
 function fastCodexMinInterval(env: NodeJS.ProcessEnv): number {
-  const configured = Number(env.BURNBAR_CODEX_MIN_INTERVAL_MS ?? 30_000);
-  return Number.isFinite(configured) && configured >= 0 ? configured : 30_000;
+  const configured = Number(env.BURNBAR_CODEX_MIN_INTERVAL_MS ?? 60_000);
+  return Number.isFinite(configured) && configured >= 0 ? configured : 60_000;
 }
 
 /** BurnBar keeps its own cache dir so it never races the launchd CLI sync's caches. */
@@ -242,6 +245,15 @@ async function runCcusageBinary(
         },
       );
       activeCollectorProcesses.add(child);
+      // Parsers are background work. Lower their priority so a long archive
+      // scan never competes with the apps the user is actually using.
+      if (child.pid !== undefined) {
+        try {
+          setPriority(child.pid, 10);
+        } catch {
+          /* best-effort */
+        }
+      }
     });
   } finally {
     const next = parserWaiters.shift();

@@ -31,6 +31,7 @@ describe("watch scheduling policy", () => {
     expect(watchIntervals({} as NodeJS.ProcessEnv)).toEqual(DEFAULT_WATCH_INTERVALS);
     expect(DEFAULT_WATCH_INTERVALS).toEqual({
       debounceMs: 1_500,
+      minCollectGapMs: 3_000,
       slowMs: 300_000,
       watchRescanMs: 60_000,
       nativePollMs: 30_000,

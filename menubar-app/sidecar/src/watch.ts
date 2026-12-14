@@ -12,6 +12,7 @@ import { createInterface } from "node:readline";
 import { resolveClaudeProjectDirs } from "../../../src/native/claude.js";
 import { resolveCodexSessionsDirs } from "../../../src/native/codex.js";
 import { vscodeGlobalStorageRoots } from "../../../src/native/vscode-agents.js";
+import { enableResidentCaches, flushResidentCaches } from "../../../src/native/file-cache.js";
 
 import { CodexLimitsReader, reconcileCodexLimits } from "./codex-limits.js";
 import {
@@ -20,12 +21,14 @@ import {
   collectSlowTier,
   mergeTiers,
   terminateCollectorProcesses,
+  type NativeTier,
   type SlowTier,
 } from "./collector.js";
 import { fetchCursorLimits, reconcileCursorLimits } from "./cursor-limits.js";
 import { ALERT_THRESHOLDS, detectAlerts, forecastLimitHit, type PercentSample } from "./forecast.js";
 import { emit, PROTOCOL_VERSION, type CursorLimits, type Limits } from "./protocol.js";
 import { summarize } from "./summarize.js";
+import { runSync } from "./sync.js";
 import {
   FixedWindowCoalescer,
   shouldForceLimitDiscovery,
@@ -59,6 +62,9 @@ export function watchRoots(env: NodeJS.ProcessEnv = process.env): string[] {
 export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   emit({ type: "hello", version: PROTOCOL_VERSION, pid: process.pid });
   const intervals = watchIntervals(env);
+  // Keep parse caches in memory between collects and write them to disk once a
+  // minute (and at shutdown) instead of on every collect.
+  if (env.BURNBAR_RESIDENT_CACHE !== "0") enableResidentCaches({ flushIntervalMs: 60_000 });
   const codexLimitReader = new CodexLimitsReader(env);
 
   let slow: SlowTier | null = null;
@@ -72,6 +78,11 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   let lastFullCollectAt: string | null = null;
   let collecting = false;
   let pending = false;
+  let currentCollect: Promise<void> | null = null;
+  let lastCollectStartedAt = 0;
+  let deferredCollect: ReturnType<typeof setTimeout> | null = null;
+  /** The latest complete native tier, reused by in-process live syncs. */
+  let lastNative: { tier: NativeTier; at: number } | null = null;
   let prevCodexPercent: number | null = null;
   const codexSamples: PercentSample[] = [];
   let lastCodexSampleAt: string | null = null;
@@ -129,17 +140,42 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
     }
   };
 
-  const collectAndEmit = async () => {
-    if (collecting) {
-      pending = true;
+  /** File events while an agent is writing arrive constantly. Start at most one
+   * event-driven collect per `minCollectGapMs`, so a busy session costs a
+   * bounded amount of CPU instead of a collect back-to-back forever. */
+  const requestCollect = () => {
+    const wait = lastCollectStartedAt + intervals.minCollectGapMs - Date.now();
+    if (wait <= 0) {
+      void collectAndEmit();
       return;
     }
+    if (deferredCollect !== null) return;
+    deferredCollect = setTimeout(() => {
+      deferredCollect = null;
+      void collectAndEmit();
+    }, wait);
+  };
+
+  const collectAndEmit = (): Promise<void> => {
+    if (collecting) {
+      pending = true;
+      return currentCollect ?? Promise.resolve();
+    }
     collecting = true;
+    lastCollectStartedAt = Date.now();
+    currentCollect = runCollect();
+    return currentCollect;
+  };
+
+  const runCollect = async () => {
     emit({ type: "status", collecting: true, lastFullCollectAt });
     try {
       // Publish cap/reset changes before any transcript aggregation awaits.
       refreshLimits();
-      const native = await collectNativeTier(env, { firstPaint: lastSummarySignature === null });
+      const firstPaint = lastSummarySignature === null;
+      const native = await collectNativeTier(env, { firstPaint });
+      // First paint skips live pricing; never upload from that tier.
+      if (!firstPaint) lastNative = { tier: native, at: Date.now() };
       const entries = mergeTiers(native, slow);
       const toolsFound = [...new Set([...native.toolsFound, ...(slow?.toolsFound ?? [])])];
       const summary = summarize(
@@ -167,11 +203,39 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
       });
     } finally {
       collecting = false;
+      currentCollect = null;
       if (pending) {
         pending = false;
-        void collectAndEmit();
+        requestCollect();
       }
     }
+  };
+
+  // Live leaderboard syncs used to start a cold `sync --native-only` process
+  // up to twice a minute. That process reloaded every parse cache and re-ran
+  // the Codex parser over the whole session archive. Here they reuse this
+  // process's warm caches and the native tier the UI is already showing.
+  let syncChain: Promise<unknown> = Promise.resolve();
+  const runInProcessSync = (id: string, nativeOnly: boolean) => {
+    syncChain = syncChain.then(async () => {
+      const lines: string[] = [];
+      let code = 1;
+      try {
+        if (currentCollect) await currentCollect;
+        if (!lastNative || Date.now() - lastNative.at > 15_000) await collectAndEmit();
+        code = await runSync({
+          env,
+          nativeOnly,
+          native: lastNative?.tier,
+          proofMaxAgeMs: nativeOnly ? 10 * 60_000 : 0,
+          print: (line) => lines.push(line),
+        });
+      } catch (err) {
+        lines.push(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+        code = 1;
+      }
+      emit({ type: "syncResult", id, code, output: lines.join("\n") });
+    });
   };
 
   // Slow tier first so the first snapshot already has the long tail when cheap.
@@ -209,7 +273,7 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   const watchers = new Map<string, FSWatcher>();
   const collectCoalescer = new FixedWindowCoalescer(
     intervals.debounceMs,
-    () => void collectAndEmit(),
+    requestCollect,
   );
   let limitsForceDiscover = false;
   const limitsCoalescer = new FixedWindowCoalescer(
@@ -286,7 +350,7 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   // readers are persistent-cache incremental, so a 30-second safety collect
   // reads only changed active files and guarantees forward progress for every
   // provider without falling back to the five-minute slow tier or archives.
-  const nativePollTimer = setInterval(() => void collectAndEmit(), intervals.nativePollMs);
+  const nativePollTimer = setInterval(requestCollect, intervals.nativePollMs);
   const limitsPollTimer = setInterval(() => refreshLimits(), intervals.limitsPollMs);
 
   const slowTimer = setInterval(() => void refreshSlow(), intervals.slowMs);
@@ -304,7 +368,9 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
     clearInterval(heartbeat);
     collectCoalescer.cancel();
     limitsCoalescer.cancel();
+    if (deferredCollect !== null) clearTimeout(deferredCollect);
     terminateCollectorProcesses();
+    flushResidentCaches();
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);
@@ -313,8 +379,12 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   const rl = createInterface({ input: process.stdin });
   rl.on("line", (line) => {
     try {
-      const cmd = (JSON.parse(line) as { cmd?: string }).cmd;
-      if (cmd === "refresh") {
+      const message = JSON.parse(line) as { cmd?: string; id?: unknown; nativeOnly?: unknown };
+      const cmd = message.cmd;
+      if (cmd === "sync" && typeof message.id === "string") {
+        runInProcessSync(message.id, message.nativeOnly === true);
+      }
+      else if (cmd === "refresh") {
         refreshLimits(true);
         void collectAndEmit();
         void refreshSlow();
