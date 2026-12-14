@@ -132,6 +132,22 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(enriched.dailyLeader, context[0])
     }
 
+    func testOvertakeRequiresSameAccountAndUtcDay() throws {
+        let data = Data(#"{"period":"today","generatedAt":"2026-12-14T23:59:00.000Z","rows":[]}"#.utf8)
+        let board = try XCTUnwrap(WbmLeaderboard.decode(data: data))
+        func profile(_ rank: Int, _ timestamp: String?, handle: String = "me") -> WbmProfile {
+            WbmProfile(handle: handle, rank: 50, dailyRank: rank, weeklyRank: 9, totalTokens: 123)
+                .withLeaderboardContext([], dailyLeader: nil, generatedAt: timestamp)
+        }
+        let prior = profile(2, board.generatedAt)
+        let later = "2026-12-14T23:59:30.000Z"
+        XCTAssertTrue(profile(3, later).wasOvertaken(since: prior))
+        XCTAssertFalse(profile(3, "2026-12-15T00:00:00.000Z").wasOvertaken(since: prior))
+        XCTAssertFalse(profile(3, later, handle: "other").wasOvertaken(since: prior))
+        XCTAssertFalse(profile(3, nil).wasOvertaken(since: prior))
+        XCTAssertFalse(profile(3, board.generatedAt).wasOvertaken(since: prior))
+    }
+
     func testAlertEdgeMirrorsSidecarSemantics() {
         var edge = AlertEdge()
         XCTAssertTrue(edge.feed(92).isEmpty) // first sample: no edge

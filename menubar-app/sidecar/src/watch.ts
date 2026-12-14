@@ -16,6 +16,7 @@ import { enableResidentCaches, flushResidentCaches } from "../../../src/native/f
 
 import { CodexLimitsReader, reconcileCodexLimits } from "./codex-limits.js";
 import {
+  burnbarCacheDir,
   claudeSessionNames,
   collectNativeTier,
   collectSlowTier,
@@ -27,6 +28,7 @@ import {
 import { fetchCursorLimits, reconcileCursorLimits } from "./cursor-limits.js";
 import { ALERT_THRESHOLDS, detectAlerts, forecastLimitHit, type PercentSample } from "./forecast.js";
 import { emit, PROTOCOL_VERSION, type CursorLimits, type Limits } from "./protocol.js";
+import { UtcUsage } from "./utc-usage.js";
 import { summarize } from "./summarize.js";
 import { runSync } from "./sync.js";
 import {
@@ -68,6 +70,7 @@ export function isRelevantPath(path: string, targets: string[]): boolean {
 export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   emit({ type: "hello", version: PROTOCOL_VERSION, pid: process.pid });
   const intervals = watchIntervals(env);
+  const clock = new UtcUsage(burnbarCacheDir(env));
   // Keep parse caches in memory between collects and write them to disk once a
   // minute (and at shutdown) instead of on every collect.
   if (env.BURNBAR_RESIDENT_CACHE !== "0") enableResidentCaches({ flushIntervalMs: 60_000 });
@@ -207,7 +210,9 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
         new Date(),
         slow?.sessions ?? [],
         claudeSessionNames(env),
+        clock,
       );
+      clock.save();
       const signature = stableSummarySignature(summary);
       if (signature !== lastSummarySignature) {
         lastSummarySignature = signature;
@@ -409,7 +414,18 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
     intervals.heartbeatMs,
   );
 
+  const scheduleMidnight = (): ReturnType<typeof setTimeout> => {
+    const next = new Date();
+    next.setUTCHours(24, 0, 0, 0);
+    return setTimeout(() => {
+      void collectAndEmit();
+      midnight = scheduleMidnight();
+    }, Math.max(1, next.getTime() - Date.now()));
+  };
+  let midnight = scheduleMidnight();
+
   const shutdown = () => {
+    clearTimeout(midnight);
     for (const w of watchers.values()) w.close();
     clearInterval(slowTimer);
     clearInterval(watchRescanTimer);

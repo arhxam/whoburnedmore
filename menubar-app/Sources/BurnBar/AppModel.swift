@@ -49,7 +49,6 @@ final class AppModel: ObservableObject {
     private var claudeEdge = ConfigurableAlertEdge()
     private var claudeSamples: [PercentSample] = []
     private var forecastAlarm = ForecastAlarm()
-    private var prevDailyRank: Int?
     private var pollTask: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     private var digestTask: Task<Void, Never>?
@@ -570,14 +569,12 @@ final class AppModel: ObservableObject {
 
     private func detectOvertaken(old: WbmState, new: WbmState) {
         guard settings.notificationsEnabled, settings.notifyOvertaken,
-              case .ready(let profile) = new, let newRank = profile.dailyRank else { return }
-        if let prev = prevDailyRank, newRank > prev {
-            notifier.deliverOvertaken(newRank: newRank)
-        }
-        prevDailyRank = newRank
+              case .ready(let previous) = old, case .ready(let current) = new,
+              current.wasOvertaken(since: previous), let rank = current.dailyRank else { return }
+        notifier.deliverOvertaken(newRank: rank)
     }
 
-    /// Streak = consecutive non-zero days in the local 14-day series. Recomputed
+    /// Streak = consecutive non-zero days in the UTC 14-day series. Recomputed
     /// whenever burn data lands (below) so it doesn't wait on the whoburnedmore
     /// poll, and again after a rank refresh.
     private func recomputeStreak() {
@@ -715,24 +712,18 @@ final class AppModel: ObservableObject {
         refreshSyncTask()
     }
 
-    /// The public board serves stale data while its cache recomputes. A successful
-    /// upload therefore gets a few bounded follow-up reads before we label the UI
-    /// synced, so the app and website converge in the same interaction.
+    /// A cached board may still be refreshing. Compare snapshot timestamps,
+    /// since account usage may include other machines.
     private func refreshLeaderboardAfterSync() async {
-        let delays: [Duration] = [.milliseconds(500), .seconds(1), .seconds(2), .seconds(3)]
-        for attempt in 0...delays.count {
-            await refreshLeaderboard()
-            guard let localToday = summary?.today.totalTokens,
-                  case .ready(let profile) = wbmState,
-                  profile.dailyRank != nil else { return }
-            let syncedToday = profile.leaderboardContext.first {
-                $0.handle.caseInsensitiveCompare(profile.handle) == .orderedSame
-            }?.todayTokens
-            if syncedToday == localToday { return }
-            if attempt < delays.count {
-                try? await Task.sleep(for: delays[attempt])
-            }
-        }
+        let previous: String?
+        if case .ready(let profile) = wbmState { previous = profile.boardGeneratedAt }
+        else { previous = nil }
+        await refreshLeaderboard()
+        guard let previous, case .ready(let profile) = wbmState,
+              profile.boardGeneratedAt == previous, profile.dailyRank != nil else { return }
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled, started, settings.syncEnabled else { return }
+        await refreshLeaderboard()
     }
 
     private static func syncFailure(_ output: String?) -> (message: String, signInCleared: Bool) {
