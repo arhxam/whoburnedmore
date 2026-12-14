@@ -99,11 +99,11 @@ Sparkle 2 checks daily and asks before installing by default (**Ask first**).
 **Manual** disables scheduling. **Check for Updates…** works in all three modes.
 Sparkle stores these preferences across upgrades.
 
-Run `bash scripts/release.sh "$PWD/release-notes/0.8.5.md"` with a configured
+Run `bash scripts/release.sh "$PWD/release-notes/0.8.6.md"` with a configured
 Apple notary profile (`BURNBAR_NOTARY_PROFILE`) or App Store Connect CLI
 profile (`BURNBAR_ASC_PROFILE`) and the existing Sparkle signing account. Validate the
-signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.5
---build 8005 --notes release-notes/0.8.5.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
+signed, stapled artifacts with `bash scripts/publish-release.sh --version 0.8.6
+--build 8006 --notes release-notes/0.8.6.md --dry-run` before publishing. Mac releases use `macos-v<version>` tags so they do not
 start the CLI’s npm publishing workflow. Stable latest-download links stay the same.
 
 The internal Xcode target, module, executable, bundle identifier, environment
