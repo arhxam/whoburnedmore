@@ -150,8 +150,14 @@ async function listJsonl(
     let dirents;
     try {
       dirents = await readdir(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
+    } catch (err) {
+      // A missing root means Continue has no local ledger. Once discovery has
+      // begun, an unreadable or vanished directory makes the corpus incomplete:
+      // do not publish an undercount or prune its files from the last-good cache.
+      if (current.depth === 0 && (err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { files: [], aborted: false };
+      }
+      return { files: [], aborted: true };
     }
     for (const d of dirents) {
       visitedEntries += 1;
@@ -190,8 +196,8 @@ export interface CollectContinueOpts {
 /**
  * Read Continue's `dev_data` JSONL and aggregate it. Best-effort and
  * time-bounded like the other native readers: `found:false` when there's no
- * `dev_data` dir (clean no-op), `timedOut:true` on a budget timeout rather than
- * submitting a partial corpus.
+ * `dev_data` dir (clean no-op), `timedOut:true` on failed/incomplete discovery or
+ * a budget timeout rather than submitting a partial corpus.
  */
 export async function collectContinue(
   opts: CollectContinueOpts = {},
