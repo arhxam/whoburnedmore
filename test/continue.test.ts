@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chmod, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -160,8 +160,7 @@ describe("collectContinue — reads dev_data on disk", () => {
         env,
         cachePath: join(dir, "cache2.json"),
       });
-      expect(empty.found).toBe(false);
-      expect(empty.entries).toEqual([]);
+      expect(empty).toEqual({ entries: [], found: false, filesScanned: 0 });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -192,6 +191,62 @@ describe("collectContinue — reads dev_data on disk", () => {
 
 describe("collectContinue — partial scans", () => {
   const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
+  it.skipIf(!canDenyRead)("does not submit a partial corpus or replace its cache when a schema directory is unreadable", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-continue-discovery-"));
+    const lockedDir = join(dir, "dev_data", "0.1.0");
+    const cachePath = join(dir, "cache.json");
+    try {
+      for (const schema of ["0.1.0", "0.2.0"]) {
+        const dataDir = join(dir, "dev_data", schema);
+        await mkdir(dataDir, { recursive: true });
+        await writeFile(join(dataDir, "tokensGenerated.jsonl"), JSON.stringify({
+          model: "gpt-5", promptTokens: 10, generatedTokens: 2, timestamp: ISO,
+        }) + "\n");
+      }
+      const full = await collectContinue({ continueDir: dir, cachePath });
+      expect(full.entries[0]).toMatchObject({ inputTokens: 20, outputTokens: 4, requestCount: 2 });
+      const cache = await readFile(cachePath, "utf8");
+
+      await chmod(lockedDir, 0o000);
+      const partial = await collectContinue({ continueDir: dir, cachePath });
+      expect(partial).toMatchObject({ entries: [], found: false, timedOut: true });
+      expect(await readFile(cachePath, "utf8")).toBe(cache);
+
+      await chmod(lockedDir, 0o700);
+      const recovered = await collectContinue({ continueDir: dir, cachePath });
+      expect(recovered.entries).toEqual(full.entries);
+      expect(recovered.timedOut).not.toBe(true);
+    } finally {
+      await chmod(lockedDir, 0o700).catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!canDenyRead)("distinguishes an unreadable dev_data root from a missing installation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-continue-root-"));
+    const dataDir = join(dir, "dev_data");
+    try {
+      await mkdir(dataDir);
+      await chmod(dataDir, 0o000);
+      const result = await collectContinue({ continueDir: dir, cachePath: join(dir, "cache.json") });
+      expect(result).toMatchObject({ entries: [], found: false, timedOut: true });
+    } finally {
+      await chmod(dataDir, 0o700).catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a dev_data path that is a file as a failed discovery", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-continue-notdir-"));
+    try {
+      await writeFile(join(dir, "dev_data"), "not a directory");
+      const result = await collectContinue({ continueDir: dir, cachePath: join(dir, "cache.json") });
+      expect(result).toMatchObject({ entries: [], found: false, timedOut: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(!canDenyRead)("flags the scan non-authoritative when a ledger file can't be read", async () => {
     const dir = await mkdtemp(join(tmpdir(), "wbm-continue-skip-"));
     const okDir = join(dir, "dev_data", "0.2.0");
