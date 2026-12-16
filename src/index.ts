@@ -904,9 +904,18 @@ async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<voi
   // `verify` is an interactive, user-initiated command, so it gets a longer read
   // budget than background collection: heavy users are exactly the ones most
   // likely to need verification.
-  const { requests, found, timedOut } = await collectClaudeRequests(process.env, {
+  const { requests, found, timedOut, failureReason } = await collectClaudeRequests(process.env, {
     budgetMs: VERIFY_READ_BUDGET_MS,
   });
+  if (failureReason) {
+    const reasons = {
+      "memory-budget": "The retained Claude Code request data exceeded the memory budget.",
+      "too-large": "A Claude Code transcript contains a record larger than the supported limit.",
+      "unreadable": "A Claude Code transcript could not be read.",
+    };
+    console.log(pc.yellow(`  ${reasons[failureReason]} Nothing was sent.`));
+    return;
+  }
   if (timedOut === true && requests.length === 0) {
     console.log(
       pc.yellow(
