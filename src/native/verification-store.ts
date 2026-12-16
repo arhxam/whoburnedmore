@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdtempSync, rmSync, createReadStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { finished } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import type { ParsedRequest } from "./claude.js";
 
@@ -49,8 +50,10 @@ export class VerificationStore {
           }
         }
       } finally {
+        const closed = finished(input, { cleanup: true }).catch(() => undefined);
         lines.close();
         input.destroy();
+        await closed;
       }
       selected = selected.concat([...records.values()]).sort(compare).slice(0, limit);
       if (selected.reduce((bytes, entry) => bytes + size(entry), 0) > 64 * 1024 * 1024) {
