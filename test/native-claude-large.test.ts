@@ -92,6 +92,26 @@ describe("large Claude transcripts", () => {
     }
   });
 
+  it("reports an unreadable verification when temporary storage cleanup fails", async () => {
+    const { dir, project, env } = await corpus();
+    const originalClose = VerificationStore.prototype.close;
+    const close = vi.spyOn(VerificationStore.prototype, "close")
+      .mockImplementation(function (this: VerificationStore) {
+        originalClose.call(this);
+        throw Object.assign(new Error("synthetic cleanup I/O failure"), { code: "EIO" });
+      });
+    try {
+      await writeFile(join(project, "session.jsonl"), usage("first", 20));
+      await expect(collectClaudeRequests(env)).resolves.toEqual({
+        requests: [], found: false, failureReason: "unreadable",
+      });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      close.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a deduplication group that exceeds its memory allowance", async () => {
     const store = new VerificationStore(row => row.outputTokens);
     try {

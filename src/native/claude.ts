@@ -598,6 +598,12 @@ export async function collectClaudeRequests(
       ? { requests: [], found: false, timedOut: true }
       : { requests: [], found: false, failureReason: "unreadable" };
   } finally {
-    disk?.close();
+    try {
+      disk?.close();
+    } catch {
+      // Cleanup can fail independently of reading (for example, a locked temp
+      // file). Keep verification fail-closed instead of rejecting the collector.
+      return { requests: [], found: false, failureReason: "unreadable" };
+    }
   }
 }
