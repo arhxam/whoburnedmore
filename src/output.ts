@@ -1,3 +1,5 @@
+import type { IncompleteRead } from "./native/claude.js";
+
 export function formatTokens(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
@@ -118,4 +120,42 @@ export function syncSummaryLine(
   }
   if (days > 0) parts.push(`this sync covered ${days} day${days === 1 ? "" : "s"}`);
   return `  ${parts.join(" · ")}`;
+}
+
+/** "read 17,551 of 50,965 transcripts", or a plain failure when nothing was counted. */
+function claudeReadProgress(read: IncompleteRead): string {
+  const n = (value: number) => value.toLocaleString("en-US");
+  return read.filesTotal > 0
+    ? `read ${n(read.filesReady)} of ${n(read.filesTotal)} transcripts`
+    : "its transcripts could not be read";
+}
+
+/**
+ * Tell the user that Claude Code is missing from this run. Without this a
+ * history too big for one read looked exactly like a complete sync.
+ */
+export function incompleteClaudeLines(read: IncompleteRead): string[] {
+  const lines = [
+    `  ⚠ Claude Code usage is NOT included in this run: ${claudeReadProgress(read)}.`,
+    "    Partial totals are never sent, so Claude numbers already on your page stay as they are.",
+  ];
+  if (read.outOfTime) {
+    lines.push(
+      "    Run again to continue where this left off. To read more per run, set WHOBURNEDMORE_READ_BUDGET_MS (milliseconds, e.g. 1200000 for 20 minutes).",
+    );
+  }
+  if (read.failed.length > 0) {
+    lines.push(
+      `    ${read.failed.length.toLocaleString("en-US")} could not be read, e.g. ${sanitizeServerText(read.failed[0]!)}`,
+    );
+  }
+  return lines;
+}
+
+/** The same notice as one line for the background log (no local paths). */
+export function incompleteClaudeLogLine(read: IncompleteRead, now: Date = new Date()): string {
+  const next = read.outOfTime
+    ? "the next sync continues from here"
+    : "run `npx whoburnedmore --dry-run` for details";
+  return `[${now.toISOString()}] Claude Code usage not sent: ${claudeReadProgress(read)}; ${next}`;
 }
