@@ -168,6 +168,13 @@ a scheduled interval and check that **Last sync** advanced without a manual uplo
 If there is no scheduler, run `npx whoburnedmore daemon` under a process manager
 after signing in. The daemon stops syncing when it exits.
 
+### Android (Termux)
+
+`pkg install nodejs-lts`, then `npx whoburnedmore`. Termux has no scheduler the CLI
+can install into, so leave `npx whoburnedmore daemon` running to keep your page
+fresh. ccusage has no Android build, so Codex, Gemini CLI, opencode and the other
+agents it reads are not counted there; Claude Code is.
+
 ### Windows
 
 On Windows, sync runs while you are signed in using a windowless Windows Script
