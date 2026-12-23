@@ -422,6 +422,9 @@ export async function readFilesWithCache<T>(opts: {
    *  `skipped` instead of failing the whole pass. For rollups that can live
    *  with one missing file, unlike the usage readers. */
   streamOversizedOnly?: boolean;
+  /** Keep and return the cached items of an unlisted file, for files the caller
+   *  knows still exist but could not list (their directory denied access). */
+  keepCached?: (path: string) => boolean;
   deadline: number;
   now?: () => number;
   maxFileBytes?: number;
@@ -468,6 +471,14 @@ export async function readFilesWithCache<T>(opts: {
     if (hit && hit.size === s.size && hit.mtimeMs === s.mtimeMs) items[index] = hit.items;
     else pending.push({ index, path, ...s, changed: hit !== undefined });
   });
+  const kept: T[][] = [];
+  if (opts.keepCached) {
+    for (const [path, hit] of Object.entries(cached)) {
+      if (rows[path] || !opts.keepCached(path)) continue;
+      rows[path] = hit;
+      kept.push(hit.items);
+    }
+  }
   pending.sort((a, b) => Number(a.changed) - Number(b.changed) || a.mtimeMs - b.mtimeMs);
 
   const saveProgress = async (): Promise<void> => {
@@ -551,7 +562,7 @@ export async function readFilesWithCache<T>(opts: {
   else await saveProgress();
   const ready = items.filter((i): i is T[] => i !== undefined);
   return {
-    itemsByFile: done ? ready : null,
+    itemsByFile: done ? ready.concat(kept) : null,
     filesRead,
     filesReady: ready.length,
     timedOut,
