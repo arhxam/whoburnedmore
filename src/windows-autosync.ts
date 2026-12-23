@@ -161,6 +161,21 @@ export function windowsTaskEnabled(xml: string): boolean {
   return xmlValues(settings, "Enabled")[0] !== "false";
 }
 
+/**
+ * Does a value read back from schtasks match the one we wrote? schtasks prints
+ * in the console's legacy code page, not UTF-8, so in `C:\Users\José` the é
+ * comes back as another byte, a lookalike letter or `?`. Comparing it literally
+ * made every run of such a user reinstall the task. Everything ASCII must match;
+ * a non-ASCII stretch may be whatever that conversion left of it.
+ */
+function sameTaskValue(actual: string, expected: string): boolean {
+  if (actual === expected) return true;
+  const pattern = expected.split(/([^\x20-\x7e]+)/).map((part, i) => i % 2 === 1
+    ? `[^<>"/]{1,${part.length * 4}}`
+    : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${pattern.join("")}$`).test(actual);
+}
+
 /** Compare semantic fields: scheduler adds defaults, IDs and registration dates. */
 export function windowsTaskDrift(
   installed: string | null,
@@ -195,7 +210,7 @@ export function windowsTaskDrift(
   ];
   for (const [scope, tag, fallback, expected] of fields) {
     const values = xmlValues(scope, tag);
-    if (values.length > 1 || (values[0] ?? fallback) !== expected) return "drift";
+    if (values.length > 1 || !sameTaskValue(values[0] ?? fallback, expected)) return "drift";
   }
   // Scheduler also adds IdleSettings/Duration by default. Only a repetition
   // duration expires our timer; treating idle duration as drift reinstalls on

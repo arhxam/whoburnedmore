@@ -532,12 +532,11 @@ export function ccusageProblem(opts?: {
 
 /** Tell the user which agents are left out, first line the warning itself. */
 export function ccusageNoticeLines({ target, reason }: CcusageProblem): string[] {
+  const why = reason === "unsupported"
+    ? `ccusage has no build for ${target}`
+    : `ccusage's ${target} package isn't installed`;
   return [
-    `  ⚠ Codex, Gemini CLI, opencode and other agents read by ccusage are not counted: ${
-      reason === "unsupported"
-        ? `it has no build for ${target}.`
-        : `its ${target} package isn't installed.`
-    }`,
+    `  ⚠ ${why}, so Codex, Gemini CLI, opencode and the other agents it reads are not counted.`,
     reason === "unsupported"
       ? "    Claude Code and the agents we read ourselves still are."
       : "    npm skipped an optional dependency. Reinstall with them on (`npm config get omit` should not say optional).",
