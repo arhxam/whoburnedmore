@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chmod, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { appendFile, chmod, mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -191,7 +191,7 @@ describe("collectContinue — reads dev_data on disk", () => {
 
 describe("collectContinue — partial scans", () => {
   const canDenyRead = process.platform !== "win32" && process.getuid?.() !== 0;
-  it.skipIf(!canDenyRead)("does not submit a partial corpus or replace its cache when a schema directory is unreadable", async () => {
+  it.skipIf(!canDenyRead)("keeps last-good rows and still counts new usage when a schema directory is unreadable", async () => {
     const dir = await mkdtemp(join(tmpdir(), "wbm-continue-discovery-"));
     const lockedDir = join(dir, "dev_data", "0.1.0");
     const cachePath = join(dir, "cache.json");
@@ -209,12 +209,17 @@ describe("collectContinue — partial scans", () => {
 
       await chmod(lockedDir, 0o000);
       const partial = await collectContinue({ continueDir: dir, cachePath });
-      expect(partial).toMatchObject({ entries: [], found: false, timedOut: true });
-      expect(await readFile(cachePath, "utf8")).toBe(cache);
+      expect(partial).toMatchObject({ entries: full.entries, found: true, timedOut: true });
+      expect(JSON.parse(await readFile(cachePath, "utf8"))).toEqual(JSON.parse(cache));
+      await appendFile(join(dir, "dev_data", "0.2.0", "tokensGenerated.jsonl"), JSON.stringify({
+        model: "gpt-5", promptTokens: 10, generatedTokens: 2, timestamp: ISO,
+      }) + "\n");
+      const grown = await collectContinue({ continueDir: dir, cachePath });
+      expect(grown.entries[0]).toMatchObject({ inputTokens: 30, requestCount: 3 });
 
       await chmod(lockedDir, 0o700);
       const recovered = await collectContinue({ continueDir: dir, cachePath });
-      expect(recovered.entries).toEqual(full.entries);
+      expect(recovered.entries).toEqual(grown.entries);
       expect(recovered.timedOut).not.toBe(true);
     } finally {
       await chmod(lockedDir, 0o700).catch(() => undefined);
