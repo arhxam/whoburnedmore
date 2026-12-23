@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { appendFile, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { describe, expect, it, vi } from "vitest";
+import { appendFile, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectClaudeNative, collectClaudeRequests } from "../src/native/claude.js";
+import { VerificationStore, VerificationMemoryError } from "../src/native/verification-store.js";
+import { prepareVerifyUpload } from "../src/verify-upload.js";
 import { MAX_NATIVE_FILE_BYTES, nativeCachePath, readFilesWithCache } from "../src/native/file-cache.js";
 import { readJsonlStream } from "../src/native/jsonl-stream.js";
 
@@ -18,6 +20,159 @@ async function corpus() {
 }
 
 describe("large Claude transcripts", () => {
+  it("selects recent requests after resolving a higher-token duplicate with an older timestamp", async () => {
+    const { dir, project, env } = await corpus();
+    const stamped = (id: string, output: number, timestamp: string) => {
+      const row = JSON.parse(usage(id, output));
+      row.timestamp = timestamp;
+      return JSON.stringify(row);
+    };
+    try {
+      await writeFile(join(project, "first.jsonl"), [
+        stamped("duplicate", 10, "2026-10-22T12:00:00Z"),
+        stamped("middle", 20, "2026-10-21T12:00:00Z"),
+      ].join("\n"));
+      await writeFile(join(project, "second.jsonl"),
+        stamped("duplicate", 100, "2026-10-20T12:00:00Z"));
+      const result = await collectClaudeRequests(env);
+      expect(result.found).toBe(true);
+      expect(result.requests.find((row) => row.key === "duplicate|duplicate"))
+        .toMatchObject({ outputTokens: 100, ts: Date.parse("2026-10-20T12:00:00Z") });
+      const selected = prepareVerifyUpload(result.requests, false, 1);
+      expect(selected.records).toHaveLength(1);
+      expect(selected.records[0].ts).toBe(Date.parse("2026-10-21T12:00:00Z"));
+      expect(selected.truncated).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies the newest upload window when distinct history exceeds the retained-data budget", async () => {
+    const { dir, project, env } = await corpus();
+    try {
+      const session = join(project, "history.jsonl");
+      await writeFile(session, "");
+      for (let batch = 0; batch < 200; batch++) {
+        const lines = [];
+        for (let index = 0; index < 1000; index++) {
+          const ordinal = batch * 1000 + index;
+          const row = JSON.parse(usage("request-" + ordinal, ordinal));
+          row.timestamp = new Date(Date.UTC(2026, 0, 1) + ordinal * 1000).toISOString();
+          lines.push(JSON.stringify(row));
+        }
+        await appendFile(session, lines.join("\n") + "\n");
+      }
+      const result = await collectClaudeRequests(env, { budgetMs: 180_000 });
+      expect(result.found).toBe(true);
+      const selected = prepareVerifyUpload(result.requests, false);
+      expect(selected.records).toHaveLength(50_000);
+      expect(selected.records[0].outputTokens).toBe(199_999);
+      expect(selected.records[49_999].outputTokens).toBe(150_000);
+      expect(selected.truncated).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("cleans temporary verification storage after a write failure and returns no partial requests", async () => {
+    const { dir, project, env } = await corpus();
+    const close = vi.spyOn(VerificationStore.prototype, "close");
+    const add = vi.spyOn(VerificationStore.prototype, "add")
+      .mockImplementation(() => { throw Object.assign(new Error("synthetic disk permission failure"), { code: "EACCES" }); });
+    try {
+      await writeFile(join(project, "session.jsonl"), usage("first", 20));
+      expect(await collectClaudeRequests(env)).toEqual({
+        requests: [], found: false, failureReason: "unreadable",
+      });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      add.mockRestore();
+      close.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports an unreadable verification when temporary storage cleanup fails", async () => {
+    const { dir, project, env } = await corpus();
+    const originalClose = VerificationStore.prototype.close;
+    const close = vi.spyOn(VerificationStore.prototype, "close")
+      .mockImplementation(function (this: VerificationStore) {
+        originalClose.call(this);
+        throw Object.assign(new Error("synthetic cleanup I/O failure"), { code: "EIO" });
+      });
+    try {
+      await writeFile(join(project, "session.jsonl"), usage("first", 20));
+      await expect(collectClaudeRequests(env)).resolves.toEqual({
+        requests: [], found: false, failureReason: "unreadable",
+      });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      close.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a deduplication group that exceeds its memory allowance", async () => {
+    const store = new VerificationStore(row => row.outputTokens, 0);
+    try {
+      store.add({
+        key: "large", hasRealId: true, date: "2026-10-20", ts: 1,
+        model: "x".repeat(8 * 1024 * 1024),
+        inputTokens: 0, outputTokens: 1, cacheCreationTokens: 0, cacheReadTokens: 0,
+      });
+      await expect(store.newest(50_001, Infinity, Date.now))
+        .rejects.toBeInstanceOf(VerificationMemoryError);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("spills to disk with the same result as memory, keeps U+2028 intact and removes its files", async () => {
+    const rows = Array.from({ length: 3_000 }, (_, i) => ({
+      key: "k" + ((i * 7919) % 1_000), hasRealId: true, date: "2026-10-20", ts: (i * 31) % 97,
+      model: i % 50 === 0 ? "model\u2028x" : "claude-opus-5-6",
+      inputTokens: 0, outputTokens: (i * 17) % 101, cacheCreationTokens: 0, cacheReadTokens: 0, cacheCreation1hTokens: 0,
+    }));
+    const memory = new VerificationStore(row => row.outputTokens);
+    const disk = new VerificationStore(row => row.outputTokens, 10_000);
+    const files = async () => (await readdir(tmpdir())).filter((name) => name.startsWith("wbm-verify-"));
+    const before = await files();
+    try {
+      for (const row of rows) { memory.add(row); disk.add(row); }
+      const expected = await memory.newest(500, Infinity, Date.now);
+      expect(expected).toHaveLength(500);
+      expect(await disk.newest(500, Infinity, Date.now)).toEqual(expected);
+      expect((await files()).length).toBeGreaterThan(before.length);
+    } finally {
+      disk.close();
+      memory.close();
+    }
+    expect(process.listenerCount("SIGINT")).toBe(0);
+  });
+
+  it("distinguishes a retained-data limit from elapsed read time", async () => {
+    const { dir, project, env } = await corpus();
+    try {
+      await writeFile(join(project, "session.jsonl"), [
+        usage("first", 20), usage("second", 30),
+      ].join("\n"));
+      const result = await collectClaudeRequests(env, {
+        maxRequestBytes: 400,
+        budgetMs: 10_000,
+        now: () => 100,
+      });
+      expect(result).toMatchObject({
+        found: false,
+        requests: [],
+        failureReason: "memory-budget",
+      });
+      expect(result.timedOut).not.toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+
   it("counts a session after it crosses 64 MiB, retains fork dedup, and agrees with verify and warm cache", async () => {
     const { dir, project, env } = await corpus();
     try {
@@ -53,7 +208,7 @@ describe("large Claude transcripts", () => {
       expect(result).toMatchObject({ found: false, entries: [], timedOut: true });
       expect(JSON.parse(await readFile(nativeCachePath("claude", env), "utf8")).files[session]).toBeUndefined();
       expect(await collectClaudeRequests(env, { maxRequestBytes: 400 }))
-        .toEqual({ found: false, requests: [], timedOut: true });
+        .toEqual({ found: false, requests: [], failureReason: "memory-budget" });
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -69,7 +224,7 @@ describe("large Claude transcripts", () => {
       const cached = JSON.parse(await readFile(nativeCachePath("claude", env), "utf8"));
       expect(cached.files[session]).toBeUndefined();
       const verify = await collectClaudeRequests(env, { maxFileBytes: 1024 });
-      expect(verify).toEqual({ found: false, requests: [], timedOut: true });
+      expect(verify).toEqual({ found: false, requests: [], failureReason: "too-large" });
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });

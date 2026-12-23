@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline/promises";
 import pc from "picocolors";
@@ -927,9 +928,20 @@ async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<voi
   // `verify` is an interactive, user-initiated command, so it gets a longer read
   // budget than background collection: heavy users are exactly the ones most
   // likely to need verification.
-  const { requests, found, timedOut } = await collectClaudeRequests(process.env, {
+  const { requests, found, timedOut, failureReason } = await collectClaudeRequests(process.env, {
     budgetMs: VERIFY_READ_BUDGET_MS,
   });
+  if (failureReason) {
+    const reasons = {
+      "memory-budget": "The retained Claude Code request data exceeded the memory budget.",
+      "too-large": "A Claude Code transcript contains a record larger than the supported limit.",
+      "unreadable": "A Claude Code transcript could not be read.",
+      "temp-storage": `Temporary files could not be written to ${tmpdir()} (is the disk full?).`,
+    };
+    console.log(pc.yellow(`  ${reasons[failureReason]} Nothing was sent.`));
+    console.log(pc.dim("  If this keeps happening, file a written appeal at whoburnedmore.com/appeal."));
+    return;
+  }
   if (timedOut === true && requests.length === 0) {
     console.log(
       pc.yellow(
@@ -1141,8 +1153,9 @@ async function runRemove(): Promise<void> {
   console.log(pc.dim("  Run `npx whoburnedmore` anytime to start fresh."));
 }
 
-/** Read budget for the interactive `verify` command (background reads use 45s). */
-const VERIFY_READ_BUDGET_MS = 180_000;
+/** Read budget for the interactive `verify` command. It reads every transcript
+ *  uncached, and a 54 GB history needs most of 180 s for the read alone (#44). */
+const VERIFY_READ_BUDGET_MS = 600_000;
 
 async function main(): Promise<void> {
   const major = Number(process.versions.node.split(".")[0]);

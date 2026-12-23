@@ -23,6 +23,7 @@
  * This module is split into a PURE core (`aggregateClaudeLines`) that the unit
  * tests drive with fixtures, and a thin filesystem wrapper (`collectClaudeNative`).
  */
+import { VerificationStore, VerificationMemoryError, VerificationStorageError } from "./verification-store.js";
 import { realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -176,6 +177,14 @@ export function accumulateClaudeLines(
 /** Bound retained request data as well as the pending JSONL record. Long tool
  * output does not consume this budget; only distinct usage records do. */
 const MAX_CLAUDE_REQUEST_BYTES = 64 * 1024 * 1024;
+
+class ClaudeRequestBudgetError extends Error {
+  constructor() {
+    super("Claude request memory budget exceeded");
+    this.name = "ClaudeRequestBudgetError";
+  }
+}
+
 function boundedLineAccumulator(acc: ClaudeAccumulator, maxBytes = MAX_CLAUDE_REQUEST_BYTES): (line: string) => void {
   const size = (r: ParsedRequest) => 256 + 2 * (r.key.length + r.model.length + r.date.length);
   let retainedBytes = [...acc.values()].reduce((total, r) => total + size(r), 0);
@@ -185,7 +194,7 @@ function boundedLineAccumulator(acc: ClaudeAccumulator, maxBytes = MAX_CLAUDE_RE
     const previous = acc.get(r.key);
     if (previous && reqTokens(r) <= reqTokens(previous)) return;
     const nextBytes = retainedBytes + size(r) - (previous ? size(previous) : 0);
-    if (nextBytes > maxBytes) throw new Error("Claude request memory budget exceeded");
+    if (nextBytes > maxBytes) throw new ClaudeRequestBudgetError();
     acc.set(r.key, r);
     retainedBytes = nextBytes;
   };
@@ -518,6 +527,13 @@ export async function collectClaudeNative(
   };
 }
 
+export type VerifyFailureReason = "memory-budget" | "unreadable" | "too-large" | "temp-storage";
+
+function verifyFailureReason(error: unknown): VerifyFailureReason {
+  if (error instanceof ClaudeRequestBudgetError || error instanceof VerificationMemoryError) return "memory-budget";
+  return error instanceof VerificationStorageError ? "temp-storage" : "unreadable";
+}
+
 /**
  * Per-request skeleton for `whoburnedmore verify`: the DEDUPED provider requests
  * (each carrying its timestamp), NOT aggregated to daily. Reuses the exact same
@@ -530,7 +546,7 @@ export async function collectClaudeNative(
 export async function collectClaudeRequests(
   env = process.env,
   opts: { budgetMs?: number; now?: () => number; maxFileBytes?: number; maxRequestBytes?: number } = {},
-): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean }> {
+): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean; failureReason?: VerifyFailureReason }> {
   const dirs = resolveClaudeProjectDirs(env);
   const files: string[] = [];
   for (const dir of dirs) files.push(...(await listJsonl(dir)));
@@ -538,29 +554,68 @@ export async function collectClaudeRequests(
 
   const now = opts.now ?? Date.now;
   const deadline = now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS);
-  const acc: ClaudeAccumulator = new Map();
-  const onLine = boundedLineAccumulator(acc, opts.maxRequestBytes);
-  let skipped = false;
-  for (const f of files) {
-    if (now() > deadline) {
-      return { requests: [], found: false, timedOut: true };
+  let disk: VerificationStore | undefined;
+  try {
+    disk = opts.maxRequestBytes === undefined ? new VerificationStore(reqTokens) : undefined;
+    const acc: ClaudeAccumulator = new Map();
+    const accumulate = boundedLineAccumulator(acc, opts.maxRequestBytes);
+    let accumulationFailure: VerifyFailureReason | undefined;
+    const onLine = (line: string) => {
+      try {
+        if (disk) {
+          const request = parseClaudeLine(line);
+          if (request) disk.add(request);
+        } else {
+          accumulate(line);
+        }
+      } catch (error) {
+        accumulationFailure = verifyFailureReason(error);
+        throw error;
+      }
+    };
+    let skipped = false;
+    for (const f of files) {
+      if (now() > deadline) {
+        return { requests: [], found: false, timedOut: true };
+      }
+      const read = await readJsonlStream(f, onLine, {
+        maxLineBytes: opts.maxFileBytes,
+        deadline,
+        now,
+        skipOversizedLine: isUsageFreeClaudeLine,
+      });
+      if (accumulationFailure) {
+        return { requests: [], found: false, failureReason: accumulationFailure };
+      }
+      if (!read.ok && read.reason === "permission-denied") {
+        // Denied at open, so no partial lines were consumed. Keep verifying the
+        // rest (as the usage read does) but flag the upload as incomplete.
+        skipped = true;
+        continue;
+      }
+      if (!read.ok) {
+        // Never expose a partial verification skeleton as complete.
+        if (read.reason === "timed-out") {
+          return { requests: [], found: false, timedOut: true };
+        }
+        return { requests: [], found: false, failureReason: read.reason === "too-large" ? "too-large" : "unreadable" };
+      }
     }
-    const read = await readJsonlStream(f, onLine, {
-      maxLineBytes: opts.maxFileBytes,
-      deadline,
-      now,
-      skipOversizedLine: isUsageFreeClaudeLine,
-    });
-    if (!read.ok && read.reason === "permission-denied") {
-      // Denied at open, so no partial lines were consumed. Keep verifying the
-      // rest (as the usage read does) but flag the upload as incomplete.
-      skipped = true;
-      continue;
-    }
-    if (!read.ok) {
-      // Never expose a partial verification skeleton as complete.
-      return { requests: [], found: false, timedOut: true };
+    const requests = disk ? await disk.newest(50_001, deadline, now) : [...acc.values()];
+    if (now() > deadline) return { requests: [], found: false, timedOut: true };
+    return { requests, found: true, ...(skipped ? { timedOut: true } : {}) };
+  } catch (error) {
+    const failureReason = verifyFailureReason(error);
+    return failureReason === "unreadable" && now() > deadline
+      ? { requests: [], found: false, timedOut: true }
+      : { requests: [], found: false, failureReason };
+  } finally {
+    try {
+      disk?.close();
+    } catch {
+      // Cleanup can fail independently of reading (for example, a locked temp
+      // file). Keep verification fail-closed instead of rejecting the collector.
+      return { requests: [], found: false, failureReason: "unreadable" };
     }
   }
-  return { requests: [...acc.values()], found: true, ...(skipped ? { timedOut: true } : {}) };
 }
