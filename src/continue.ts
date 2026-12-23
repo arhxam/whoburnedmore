@@ -19,7 +19,7 @@
  */
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { DailyUsageEntry } from "./shared.js";
 import type { NativeCollectResult } from "./native/claude.js";
 import { nativeCachePath, readFilesWithCache } from "./native/file-cache.js";
@@ -138,10 +138,11 @@ export function parseContinueJsonl(content: string): DailyUsageEntry[] {
 async function listJsonl(
   root: string,
   opts: { deadline: number; now: () => number; maxFiles: number },
-): Promise<{ files: string[]; aborted: boolean }> {
+): Promise<{ files: string[]; aborted: boolean; denied?: string[] }> {
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   let queueIndex = 0;
   const files: string[] = [];
+  const denied: string[] = [];
   let visitedEntries = 0;
   const maxEntries = Math.max(1_000, opts.maxFiles * 20);
   while (queueIndex < queue.length) {
@@ -150,8 +151,19 @@ async function listJsonl(
     let dirents;
     try {
       dirents = await readdir(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // A missing root means Continue has no local ledger.
+      if (current.depth === 0 && code === "ENOENT") return { files: [], aborted: false };
+      // A denied directory usually stays denied, so one must not switch the whole
+      // reader off. The caller reuses its last-good rows and flags the scan partial.
+      if (code === "EACCES" || code === "EPERM") {
+        denied.push(current.dir);
+        continue;
+      }
+      // Anything else (vanished mid-scan, I/O error) may pass: skip this run
+      // rather than publish an undercount or prune the last-good cache.
+      return { files: [], aborted: true };
     }
     for (const d of dirents) {
       visitedEntries += 1;
@@ -168,7 +180,7 @@ async function listJsonl(
       }
     }
   }
-  return { files, aborted: false };
+  return { files, aborted: false, ...(denied.length > 0 ? { denied } : {}) };
 }
 
 /** Bump when the parse/aggregate semantics change — invalidates the per-file cache. */
@@ -190,8 +202,8 @@ export interface CollectContinueOpts {
 /**
  * Read Continue's `dev_data` JSONL and aggregate it. Best-effort and
  * time-bounded like the other native readers: `found:false` when there's no
- * `dev_data` dir (clean no-op), `timedOut:true` on a budget timeout rather than
- * submitting a partial corpus.
+ * `dev_data` dir (clean no-op), `timedOut:true` on failed/incomplete discovery or
+ * a budget timeout rather than submitting a partial corpus.
  */
 export async function collectContinue(
   opts: CollectContinueOpts = {},
@@ -209,7 +221,8 @@ export async function collectContinue(
     return { entries: [], found: false, filesScanned: 0, timedOut: true };
   }
   const files = discovery.files;
-  if (files.length === 0) return { entries: [], found: false, filesScanned: 0 };
+  const denied = discovery.denied;
+  if (files.length === 0 && !denied) return { entries: [], found: false, filesScanned: 0 };
 
   const res = await readFilesWithCache<CachedRow>({
     files,
@@ -224,6 +237,7 @@ export async function collectContinue(
         e.costUSD,
         e.requestCount ?? 0,
       ]),
+    ...(denied ? { keepCached: (path: string) => denied.some((dir) => path.startsWith(dir + sep)) } : {}),
     deadline,
     now,
   });
@@ -263,10 +277,10 @@ export async function collectContinue(
   }));
   return {
     entries,
-    found: true,
+    found: res.itemsByFile.length > 0 || files.length > 0,
     filesScanned: res.filesRead,
     // A skipped file leaves this scan partial: keep its rows, but flag it like
     // a timeout so request fingerprints are never lowered on its account.
-    ...(res.skipped || res.permissionDenied ? { timedOut: true } : {}),
+    ...(denied || res.skipped || res.permissionDenied ? { timedOut: true } : {}),
   };
 }
