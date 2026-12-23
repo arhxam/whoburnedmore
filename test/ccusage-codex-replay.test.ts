@@ -378,6 +378,128 @@ INSERT INTO model_usage VALUES ('u2', 's1', ${at + 1000}, 'GLM-5.2', 'builtin:za
     });
   }, 30_000);
 
+  // The `agy` CLI's own store (public issue #16): one SQLite file per
+  // conversation, each gen_metadata row a protobuf whose usage message records
+  // total output (#3) = thinking (#9) + visible response (#10).
+  it("reads agy CLI conversations, including thinking tokens", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wbm-ccusage-agy-"));
+    const dir = join(root, ".gemini", "antigravity-cli", "conversations");
+    await mkdir(dir, { recursive: true });
+    await mkdir(join(root, "xdg"), { recursive: true });
+    const varint = (value: number): Buffer => {
+      const out: number[] = [];
+      let n = value;
+      while (n >= 128) {
+        out.push((n % 128) | 128);
+        n = Math.floor(n / 128);
+      }
+      out.push(n);
+      return Buffer.from(out);
+    };
+    const num = (field: number, value: number) =>
+      Buffer.concat([varint(field * 8), varint(value)]);
+    const bytes = (field: number, value: Buffer | string) => {
+      const b = Buffer.from(value as string);
+      return Buffer.concat([varint(field * 8 + 2), varint(b.length), b]);
+    };
+    const stamp = (iso: string) => num(1, Date.parse(iso) / 1000);
+    const usage = (id: string) =>
+      Buffer.concat([
+        num(2, 1000), num(3, 1000), num(5, 5000), num(9, 700), num(10, 300), bytes(11, id),
+      ]);
+    // Older agy dates each generation in chatModel.#9.#4.
+    const dated = (id: string, model: string, iso: string) =>
+      bytes(1, Buffer.concat([
+        bytes(4, usage(id)), bytes(9, bytes(4, stamp(iso))), bytes(19, model),
+      ]));
+    // agy 1.1.18+ dropped that field; the turn's date is in `steps`.
+    const undated = (id: string, model: string) =>
+      bytes(1, Buffer.concat([bytes(4, usage(id)), bytes(19, model)]));
+    const step = (id: string, iso: string) =>
+      Buffer.concat([bytes(1, stamp(iso)), bytes(9, usage(id))]);
+    const flash = "gemini-3.8-flash-high";
+    const write = async (name: string, created: string, gens: Buffer[], steps: Buffer[]) => {
+      const db = await openSqlite(join(dir, name));
+      if (!db) return false;
+      const hex = (b: Buffer) => `x'${b.toString("hex")}'`;
+      db.exec(`
+CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+CREATE TABLE trajectory_metadata_blob (data BLOB);
+INSERT INTO trajectory_metadata_blob VALUES (${hex(bytes(2, stamp(created)))});
+${gens.map((g, i) => `INSERT INTO gen_metadata VALUES (${i}, ${hex(g)});`).join("\n")}
+${steps.map((g, i) => `INSERT INTO steps VALUES (${i}, ${hex(g)});`).join("\n")}
+`);
+      db.close();
+      return true;
+    };
+    const built = await write("old.db", "2026-08-09T09:00:00Z", [
+      dated("r1", flash, "2026-08-09T10:00:00Z"),
+      dated("r2", flash, "2026-08-10T10:00:00Z"),
+      dated("r3", "claude-sonnet-4-6", "2026-08-10T11:00:00Z"),
+    ], []);
+    if (!built) return;
+    await write("new.db", "2026-08-11T09:00:00Z", [undated("r4", flash)], [
+      step("r4", "2026-08-12T10:00:00Z"),
+    ]);
+
+    const entries = await ccusageDaily("antigravity", isolatedEnv(root, {}));
+    const rows = entries
+      .map((e) => [e.date, e.model, e.inputTokens, e.outputTokens, e.cacheReadTokens])
+      .sort((a, b) => `${a[0]} ${a[1]}`.localeCompare(`${b[0]} ${b[1]}`));
+    expect(rows).toEqual([
+      ["2026-08-09", flash, 1000, 1000, 5000],
+      // Two models share the day: ccusage reports one thinking total for it.
+      ["2026-08-10", "claude-sonnet-4-6", 1000, 300, 5000],
+      ["2026-08-10", flash, 1000, 300, 5000],
+      ["2026-08-10", "unknown", 0, 1400, 0],
+      // Dated by its step, not by when the conversation was created.
+      ["2026-08-12", flash, 1000, 1000, 5000],
+    ]);
+    expect(entries.find((e) => e.model === "unknown")?.costUSD).toBe(0);
+  }, 30_000);
+
+  // Public issue #11: the harness appends zstd frames to session.v<N>.jsonl.zstd.
+  it("reads DeepSeek Harness session logs, plain and zstd", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wbm-ccusage-dsh-"));
+    await mkdir(join(root, "xdg"), { recursive: true });
+    const at = Date.parse("2026-08-09T10:00:00.000Z");
+    const log = (id: string, inputTokens: number) =>
+      [
+        { type: "session", version: 4, id, createdAt: at, cwd: "/work/app", isSeeded: false },
+        { type: "request/header", seq: 3, time: at + 1, data: { header: { config: { provider: "deepseek-official", model: "deepseek-v4-pro" } } } },
+        { type: "assistant/message", seq: 5, time: at + 2, data: { usage: { inputTokens, outputTokens: 300, cacheReadTokens: 8000 } } },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n") + "\n";
+    const plain = join(root, ".dsh", "sessions", "--work-app--", "session-1");
+    await mkdir(plain, { recursive: true });
+    await writeFile(join(plain, "session.v4.jsonl"), log("s1", 1200));
+    const { zstdCompressSync } = (await import("node:zlib")) as unknown as {
+      zstdCompressSync?: (input: Buffer) => Buffer;
+    };
+    if (zstdCompressSync) {
+      const packed = join(root, ".dsh", "sessions", "--work-app--", "session-2");
+      await mkdir(packed, { recursive: true });
+      await writeFile(
+        join(packed, "session.v4.jsonl.zstd"),
+        zstdCompressSync(Buffer.from(log("s2", 100))),
+      );
+    }
+    const env = isolatedEnv(root, {});
+    delete env.DSH_HOME;
+    const entries = await ccusageDaily("dsh", env);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      date: "2026-08-09",
+      tool: "dsh",
+      model: "deepseek-v4-pro",
+      inputTokens: zstdCompressSync ? 1300 : 1200,
+      outputTokens: zstdCompressSync ? 600 : 300,
+      cacheReadTokens: zstdCompressSync ? 16000 : 8000,
+    });
+  }, 30_000);
+
   it("exposes an antigravity source that reports nothing for an empty home", async () => {
     const root = await mkdtemp(join(tmpdir(), "wbm-ccusage-antigravity-"));
     await mkdir(join(root, "xdg"), { recursive: true });

@@ -35,7 +35,10 @@ import {
   readFilesWithCache,
 } from "./file-cache.js";
 import { readJsonlStream } from "./jsonl-stream.js";
+import { NATIVE_READ_BUDGET_MS, readBudgetMs } from "./read-budget.js";
 import { localUsageDate } from "./usage-date.js";
+
+export { NATIVE_READ_BUDGET_MS };
 
 /** One deduped provider request extracted from a transcript line. */
 export interface ParsedRequest {
@@ -324,12 +327,24 @@ async function listJsonl(dir: string): Promise<string[]> {
   for (const d of dirents) {
     const full = join(dir, d.name);
     if (d.isDirectory()) {
-      out.push(...(await listJsonl(full)));
+      // Not push(...): spreading a six-figure listing overflows the stack.
+      for (const f of await listJsonl(full)) out.push(f);
     } else if (d.isFile() && d.name.endsWith(".jsonl")) {
       out.push(full);
     }
   }
   return out;
+}
+
+/** How far a read got that could not account for every transcript. */
+export interface IncompleteRead {
+  /** Transcripts parsed so far, across runs. */
+  filesReady: number;
+  filesTotal: number;
+  /** The read budget ran out; another run continues from here. */
+  outOfTime: boolean;
+  /** Transcripts that could not be parsed at all (local paths, never sent). */
+  failed: string[];
 }
 
 export interface NativeCollectResult {
@@ -339,22 +354,11 @@ export interface NativeCollectResult {
   filesScanned: number;
   /** True when the read abandoned early on its time budget (caller should fall back). */
   timedOut?: boolean;
+  /** Set (Claude only) when the rows were withheld because the read is unfinished. */
+  incomplete?: IncompleteRead;
   /** Transcripts the OS refused to let us read; their usage is not included. */
   permissionDenied?: string[];
 }
-
-/**
- * Wall-clock budget for the whole native Claude read. With the persistent
- * per-file cache a steady-state run only reads the files that changed since the
- * last run (seconds even under launchd Background throttling), so this budget
- * effectively gates only the COLD first pass over a big corpus. It was 20s,
- * which a multi-GB corpus chronically blew on every 15-minute background tick —
- * the source then silently dropped out of the payload run after run and heavy
- * users' day-rows were born hours late (the daily-board "missing people" bug).
- * 45s makes a one-shot cold build succeed on most machines; a corpus too big
- * even for that still converges, because progress persists across ticks.
- */
-export const NATIVE_READ_BUDGET_MS = 45_000;
 
 /** Bump when parse/dedup semantics change — invalidates the per-file cache. */
 // v4: rows carry the 1h-TTL cache-write count (priced at the 1h rate).
@@ -453,8 +457,8 @@ export function isUsageFreeClaudeLine(head: string): boolean {
  * Incremental via the persistent per-file cache: transcripts are append-only,
  * so files whose (size, mtime) are unchanged reuse their cached parse and only
  * new/changed files are read — steady state is "today's active sessions", not
- * the whole corpus. The wall-clock budget therefore effectively gates only the
- * cold first pass; on timeout, progress is PERSISTED (a later run resumes and
+ * the whole corpus. The budget (see read-budget.ts) therefore effectively gates
+ * only the cold first pass; on timeout, progress is PERSISTED (a later run resumes and
  * completes) and `found:false` keeps the abandon-to-ccusage semantics — a
  * partial corpus is never submitted (recent days would be overwritten with an
  * undercount). Cross-file fork dedup is preserved because per-file rows are
@@ -467,24 +471,23 @@ export async function collectClaudeNative(
 ): Promise<NativeCollectResult> {
   const dirs = resolveClaudeProjectDirs(env);
   const files: string[] = [];
-  for (const dir of dirs) files.push(...(await listJsonl(dir)));
+  for (const dir of dirs) for (const f of await listJsonl(dir)) files.push(f);
   if (files.length === 0) return { entries: [], found: false, filesScanned: 0 };
 
   const now = opts.now ?? Date.now;
-  const deadline = now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS);
   const res = await readFilesWithCache<CachedRequest>({
     files,
     cachePath: opts.cachePath ?? nativeCachePath("claude", env),
     version: CLAUDE_CACHE_VERSION,
     parseFile: parseFileToCache,
-    streamFile: async (path) => {
+    streamFile: async (path, deadline) => {
       const acc: ClaudeAccumulator = new Map();
       const read = await readJsonlStream(path, boundedLineAccumulator(acc, opts.maxRequestBytes), {
         deadline, now, maxLineBytes: opts.maxLineBytes, skipOversizedLine: isUsageFreeClaudeLine,
       });
       return read.ok ? { ok: true, items: accumulatorToCache(acc, path) } : read;
     },
-    deadline,
+    deadline: now() + (opts.budgetMs ?? readBudgetMs(env)),
     now,
   });
   if (!res.itemsByFile) {
@@ -494,6 +497,12 @@ export async function collectClaudeNative(
       filesScanned: res.filesRead,
       // Existing callers use timedOut to reject incomplete fingerprints too.
       timedOut: true,
+      incomplete: {
+        filesReady: res.filesReady,
+        filesTotal: files.length,
+        outOfTime: res.timedOut,
+        failed: res.failed ?? [],
+      },
     };
   }
   // Cross-file dedup: forked/duplicated sessions repeat (message.id, requestId)

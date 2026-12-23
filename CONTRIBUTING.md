@@ -44,6 +44,8 @@ and renders offline; decline its optional publish prompt to keep it offline. See
   standard library, and explain any new dependency in the pull request.
 - **Add a test.** New readers, aggregation or pricing logic need tests in [`test/`](./test),
   using synthetic fixtures only. Never commit real transcripts, prompts or account data.
+- **Never count a token twice.** Before adding a source, check that no other reader already
+  covers it, and that a vendor or account total doesn't overlap local logs.
 - **Match the style.** Run `npm run lint` and `npm test` before opening a pull request.
 
 ## Good first issues
@@ -54,7 +56,7 @@ and renders offline; decline its optional publish prompt to keep it offline. See
 - Read a new coding agent's usage. The [README](./README.md#supported-sources) lists
   what's covered today. Many agents are read through
   [ccusage](https://github.com/ccusage/ccusage), so support added there often needs only
-  a small change here.
+  a small change here. Cloud-only usage is [not supported](./README.md#not-supported).
 - Improve the `--local` HTML dashboard.
 
 ## Reporting bugs

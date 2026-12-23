@@ -20,6 +20,7 @@ import { basename, join, resolve } from "node:path";
 import type { DailyUsageEntry } from "../shared.js";
 import { estimateCostUSD } from "../pricing.js";
 import { nativeCachePath, readFilesWithCache } from "./file-cache.js";
+import { readBudgetMs } from "./read-budget.js";
 import { localUsageDate } from "./usage-date.js";
 
 function num(n: unknown): number {
@@ -337,10 +338,6 @@ export interface NativeCollectResult {
   legacyEntries?: DailyUsageEntry[];
 }
 
-/** Wall-clock budget for the whole native Codex read (see claude.ts — with the
- *  per-file cache this effectively gates only the cold first pass). */
-export const NATIVE_READ_BUDGET_MS = 45_000;
-
 /** Bump when parse semantics change — invalidates the per-file cache. */
 export const CODEX_CACHE_VERSION = 7;
 
@@ -442,7 +439,7 @@ export async function collectCodexNative(
         ),
       ];
     },
-    deadline: now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS),
+    deadline: now() + (opts.budgetMs ?? readBudgetMs(env)),
     now,
   });
   if (!res.itemsByFile) {
