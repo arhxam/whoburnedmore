@@ -1,10 +1,11 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentStat, SkillStat, ToolStat } from "./shared.js";
-import { NATIVE_READ_BUDGET_MS, resolveClaudeProjectDirs } from "./native/claude.js";
+import { resolveClaudeProjectDirs } from "./native/claude.js";
 import { resolveCodexSessionsDirs } from "./native/codex.js";
 import { nativeCachePath, readFilesWithCache } from "./native/file-cache.js";
 import { readJsonlStream } from "./native/jsonl-stream.js";
+import { NATIVE_READ_BUDGET_MS } from "./native/read-budget.js";
 
 // ccusage gives tokens by tool/model, but not which tools/skills/MCP servers you
 // actually invoke, how much runs inside subagents, or how reliable your tools
@@ -728,6 +729,7 @@ export function listTranscripts(
  */
 export async function collectAttribution(
   env: NodeJS.ProcessEnv = process.env,
+  opts: { budgetMs?: number } = {},
 ): Promise<AttributionResult> {
   const acc = createAccumulator();
   // ONE shared deadline for the whole scan (Claude + Codex), so raising the
@@ -737,7 +739,7 @@ export async function collectAttribution(
   // approaches the deadline; a cold run that DOES time out persists its progress
   // and the next tick resumes (mirrors the native readers). `complete` still
   // means "full snapshot" for the server's no-shrink guard — unchanged.
-  const deadline = Date.now() + TIME_BUDGET_MS;
+  const deadline = Date.now() + (opts.budgetMs ?? TIME_BUDGET_MS);
   let complete = true;
 
   const mergeInto = (res: {
@@ -775,7 +777,7 @@ export async function collectAttribution(
         cachePath: nativeCachePath("attribution-claude", env),
         version: ATTRIBUTION_CACHE_VERSION,
         parseFile: parseClaudeAttrFile,
-        streamFile: (path) => streamAttrFile(path, "claude", deadline),
+        streamFile: (path, stopAt) => streamAttrFile(path, "claude", stopAt),
         streamOversizedOnly: true,
         deadline,
       });
@@ -789,7 +791,7 @@ export async function collectAttribution(
         cachePath: nativeCachePath("attribution-codex", env),
         version: ATTRIBUTION_CACHE_VERSION,
         parseFile: parseCodexAttrFile,
-        streamFile: (path) => streamAttrFile(path, "codex", deadline),
+        streamFile: (path, stopAt) => streamAttrFile(path, "codex", stopAt),
         streamOversizedOnly: true,
         deadline,
       });
