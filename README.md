@@ -49,7 +49,8 @@ plain GET that sends nothing about you (see below).
 
 ## Supported sources
 
-Usage is read only from logs and databases the agents keep **on this machine**.
+Most usage is read from logs and databases the agents keep **on this machine**. Cursor, Grok
+Bot, Amp and Capy are read from the vendor with your own sign-in or key.
 
 | Source | How it's read |
 |---|---|
@@ -57,7 +58,9 @@ Usage is read only from logs and databases the agents keep **on this machine**.
 | Codex CLI | ccusage's replay-aware reader for `sessions` and `archived_sessions` under `CODEX_HOME` (default `~/.codex`) |
 | Gemini CLI, GitHub Copilot CLI, OpenCode, Droid, Goose, Kimi, Qwen, Kilo, OpenClaw, Hermes, pi, Codebuff | [ccusage](https://github.com/ccusage/ccusage) |
 | Amp (local threads and cloud Orbs) | Your local Amp sign-in, used to run `amp usage --details` for your own per-day, per-model usage (finished days are cached locally, so a sync makes at most 8 of Amp's 60 hourly usage lookups; `--local` runs read only the cache). Older installs' `~/.local/share/amp/threads` via ccusage. Set `WHOBURNEDMORE_AMP=0` to turn it off |
-| Google Antigravity (desktop, CLI, IDE), Grok Build CLI, ZCode, DeepSeek Harness | ccusage |
+| Google Antigravity (desktop, the `agy` CLI, IDE) | ccusage, from the conversation databases in `~/.gemini/antigravity*/conversations/*.db` |
+| DeepSeek Harness | ccusage, from the session logs in `~/.dsh/sessions` |
+| Grok Build CLI, ZCode | ccusage |
 | AutoClaw (Z.ai) | ccusage's OpenClaw reader, pointed at AutoClaw's own `~/.openclaw-autoclaw` |
 | Zed Agent, Kiro, Crush, Augment Code, Junie, Qoder, Mux, Mistral Vibe, CodeBuddy, WorkBuddy, Command Code, MiMo Code, Jcode, OpenCodeReview, Gajae-Code, Kimchi, Reasonix, Prime Agent, Freebuff, Fx, oh-my-pi, Senpi, Muse, Aside, Proma, bb | [tokscale](https://github.com/junhoyeo/tokscale), run `--offline` and restricted to agents nothing else here reads, so no day is counted twice |
 | Cursor | Your local Cursor sign-in, used to fetch your own usage events from Cursor's dashboard API (the session token goes only to Cursor, never to whoburnedmore) |
@@ -67,17 +70,36 @@ Usage is read only from logs and databases the agents keep **on this machine**.
 | Continue | Native reader for `~/.continue` |
 | Devin (CLI, and Desktop's local sessions) | Native reader for `~/.local/share/devin/cli/sessions/*/log.jsonl` (Windows: `%APPDATA%\devin\cli`); older installs' `sessions.db` via tokscale |
 
-**Not supported:** usage that only exists in a provider's cloud — ChatGPT or Claude on the
-web or in apps, cloud agents (including Devin's hosted sessions), and Grok on the web or in X.
-There is no local record to read, and the CLI never estimates usage it can't read. Local
-model servers (LM Studio, Unsloth) and request proxies are deliberately not counted. Older Antigravity builds that kept only
-encrypted conversation logs can't be counted either.
+### Not supported
 
-**Something missing?** Run `npx whoburnedmore --dry-run` to see exactly which tools and
-days were found on this machine (nothing is sent). If a source you use isn't listed, its data
-isn't readable locally yet. If it's listed but empty, run the CLI on the machine where you
-use that agent. If the numbers are right locally but your page is stale, run
-`npx whoburnedmore status` to check background sync.
+The CLI never estimates usage it can't read, so these are left out:
+
+- **Usage that exists only in a provider's cloud:** ChatGPT or Claude on the web or in
+  apps, OpenAI dots, cloud agents such as Codex cloud tasks and Devin's hosted sessions,
+  and Grok on the web or in X. The CLI has no local record to read for these. (Cursor, Grok
+  Bot, Amp and Capy work because each vendor returns your own per-model token counts.)
+- **OpenAI account totals.** Codex can report a token total per day for your account
+  (`account/usage/read`), but with no model or input/output/cache split. The total may also
+  include the local Codex sessions counted here, so adding it could count tokens twice.
+- **Older Antigravity history** kept only as encrypted conversation logs.
+- **Local model servers** (LM Studio, Unsloth) **and request proxies**, which would count
+  other agents' requests again.
+
+There is no import for past cloud usage. For local agents, history goes back as far as the
+logs still on your disk.
+
+### Something missing?
+
+Run `npx whoburnedmore --dry-run` on the machine where you use the agent. It prints the tools
+and days found there and submits nothing. Then compare:
+
+| What you see | What it means | What to do |
+|---|---|---|
+| The source isn't in the table above | Unsupported | Nothing to fix locally. Open an issue if the agent keeps token counts on disk |
+| The source is in the table but not in the dry run | No usage was found, or its reader failed; the dry run doesn't say which | Check that the agent's data is on this machine and under this user account. For Cursor and Grok Bot, check that you're signed in to Cursor; for Capy, that `CAPY_API_KEY` is set. For a ccusage source, run its reader alone to see any warnings: `npx ccusage@20.1.2 antigravity daily --offline` (or `opencode`, `dsh`, …) |
+| The dry run is right but your page is behind | The sync is failing or stale | Run `npx whoburnedmore status` and check **Last sync**, then run `npx whoburnedmore` to see any error |
+
+A recent **Last sync** means an upload succeeded. It doesn't mean every source was read.
 
 ## Commands
 

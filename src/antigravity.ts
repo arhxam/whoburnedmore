@@ -1,7 +1,7 @@
 /**
  * Google Antigravity detection + an honest notice for when it yields nothing.
  *
- * Current Antigravity builds (desktop, CLI, IDE) keep a per-conversation SQLite
+ * Current Antigravity builds (desktop, the `agy` CLI, IDE) keep a per-conversation SQLite
  * ledger at `~/.gemini/<antigravity|antigravity-cli|antigravity-ide>/
  * conversations/*.db`, which the bundled ccusage (>= 20.0.29) reads as the
  * `antigravity` source. Older builds kept only encrypted `*.pb` conversation
@@ -29,8 +29,8 @@ export function detectAntigravity(env: NodeJS.ProcessEnv = process.env): boolean
 /** Plain-text lines explaining how Antigravity usage is (and isn't) counted. */
 export function antigravityNoticeLines(): string[] {
   return [
-    "  • Google Antigravity detected. Its usage is read from the local",
-    "    conversation databases (~/.gemini/antigravity*/conversations/*.db).",
+    "  • Google Antigravity (app, IDE or `agy` CLI) detected. Its usage is read from",
+    "    the local conversation databases (~/.gemini/antigravity*/conversations/*.db).",
     "    Older Antigravity versions kept only encrypted logs with no token",
     "    counts; that history can't be counted. Update Antigravity if none shows.",
   ];

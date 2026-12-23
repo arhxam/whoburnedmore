@@ -256,6 +256,19 @@ export function splitDayCostByPrice<
   });
 }
 
+/**
+ * Sources whose thinking tokens ccusage reports only inside a day's
+ * `totalTokens`, never in `outputTokens` or a model breakdown.
+ *
+ * Antigravity's ledger records total output = thinking + visible response;
+ * ccusage puts just the visible part in `outputTokens`, so mapping the four
+ * buckets alone silently dropped every thinking token (while its cost, computed
+ * from total output, stayed in). Other sources are left out on purpose: there
+ * the remainder can be an unexplained total, or reasoning the agent already
+ * included in output, and adding it could count tokens twice.
+ */
+const REASONING_IN_TOTAL_ONLY = new Set(["antigravity"]);
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -351,6 +364,31 @@ export function mapCcusageDaily(
           costUSD: dayCost,
         },
       ];
+    }
+
+    if (REASONING_IN_TOTAL_ONLY.has(tool)) {
+      const counted = candidates.reduce(
+        (s, c) =>
+          s + c.inputTokens + c.outputTokens + c.cacheCreationTokens + c.cacheReadTokens,
+        0,
+      );
+      const reasoning = norm(day.totalTokens) - counted;
+      if (reasoning > 0) {
+        // Thinking is output (as providers bill it). ccusage gives one number
+        // per day, so a mixed-model day can't be split without guessing: keep
+        // the recorded amount under "unknown". Its cost is already in the
+        // models' rows.
+        if (candidates.length === 1) candidates[0]!.outputTokens += reasoning;
+        else
+          candidates.push({
+            model: "unknown",
+            inputTokens: 0,
+            outputTokens: reasoning,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            costUSD: 0,
+          });
+      }
     }
 
     for (const c of candidates) {
