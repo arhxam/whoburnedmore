@@ -135,6 +135,25 @@ visible, the CLI checks the npm registry for a newer release at most once a day
 foreground runs and in `npx whoburnedmore status` when one exists. The server endpoint is
 overridable with `WHOBURNEDMORE_API`.
 
+### Large histories
+
+Transcripts are parsed once and remembered, so only a first read of a very large
+history takes long. Each run spends a limited time on it: 3 minutes when you run the
+command yourself, 45 seconds in background sync. Until every Claude Code transcript has
+been read, Claude Code is left out of the run (a partial total would replace correct
+numbers), and the CLI prints how far it got, for example `read 17,551 of 50,965
+transcripts`; background sync writes that to `sync.log`. Run it again to continue.
+
+To read more per run, set `WHOBURNEDMORE_READ_BUDGET_MS` in milliseconds:
+
+```sh
+WHOBURNEDMORE_READ_BUDGET_MS=1200000 npx whoburnedmore --dry-run   # up to 20 minutes
+```
+
+The accepted range is 45 seconds to 60 minutes, and at most 4 minutes in background sync
+so that a run always ends before the next one starts. It applies to every local reader
+and to the `ccusage` fallback. Values that aren't a whole number are ignored.
+
 ### Remote VMs and SSH
 
 Run `npx whoburnedmore` in the VM's terminal. Over SSH or on Linux without an X11

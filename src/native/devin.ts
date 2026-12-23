@@ -46,9 +46,9 @@ import { join } from "node:path";
 import type { DailyUsageEntry } from "../shared.js";
 import { estimateCostUSD } from "../pricing.js";
 import type { NativeCollectResult } from "./claude.js";
-import { NATIVE_READ_BUDGET_MS } from "./claude.js";
 import { nativeCachePath, readFilesWithCache } from "./file-cache.js";
 import { readJsonlStream } from "./jsonl-stream.js";
+import { readBudgetMs } from "./read-budget.js";
 import { localUsageDate } from "./usage-date.js";
 
 export const DEVIN_TOOL = "devin";
@@ -276,14 +276,13 @@ export async function collectDevinNative(
   const files = await listDevinSessionLogs(opts.roots ?? devinCliRoots(env));
   if (files.length === 0) return { entries: [], found: false, filesScanned: 0 };
 
-  const deadline = now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS);
   const res = await readFilesWithCache<DevinRow>({
     files,
     cachePath: opts.cachePath ?? nativeCachePath("devin", env),
     version: DEVIN_CACHE_VERSION,
     parseFile: (content) => parseDevinSessionLog(content, now()),
     // Session logs carry tool output and can outgrow the text cap; stream them.
-    streamFile: async (path) => {
+    streamFile: async (path, deadline) => {
       const records: Array<{ nodeId: string; request: ParsedRequest | null }> = [];
       const at = now();
       const read = await readJsonlStream(
@@ -296,7 +295,7 @@ export async function collectDevinNative(
       );
       return read.ok ? { ok: true, items: aggregateDevinSession(records) } : read;
     },
-    deadline,
+    deadline: now() + (opts.budgetMs ?? readBudgetMs(env)),
     now,
   });
   if (!res.itemsByFile) {

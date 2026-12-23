@@ -22,8 +22,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DailyUsageEntry } from "./shared.js";
 import type { NativeCollectResult } from "./native/claude.js";
-import { NATIVE_READ_BUDGET_MS } from "./native/claude.js";
 import { nativeCachePath, readFilesWithCache } from "./native/file-cache.js";
+import { readBudgetMs } from "./native/read-budget.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { estimateCostUSD } from "./pricing.js";
 
@@ -199,7 +199,7 @@ export async function collectContinue(
   const env = opts.env ?? process.env;
   const home = opts.continueDir ?? join(env.HOME || homedir(), ".continue");
   const now = opts.now ?? Date.now;
-  const deadline = now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS);
+  const deadline = now() + (opts.budgetMs ?? readBudgetMs(env));
   const discovery = await listJsonl(join(home, "dev_data"), {
     deadline,
     now,

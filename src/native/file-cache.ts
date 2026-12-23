@@ -24,7 +24,8 @@
  *    still sees every file's requests and keeps its max-wins semantics.
  *  - On budget exhaustion the progress so far is PERSISTED before bailing, so a
  *    corpus too large for one tick is finished across ticks — the cold first
- *    pass converges instead of starving forever.
+ *    pass converges instead of starving forever. The budget pays only for
+ *    parsing, and never-read files go first, so every run moves forward.
  */
 import {
   chmodSync,
@@ -38,6 +39,7 @@ import { lstat, open, stat } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { defaultConfigDir } from "../config.js";
+import { MAX_BACKGROUND_READ_BUDGET_MS } from "./read-budget.js";
 
 interface CachedFile<T> {
   size: number;
@@ -54,7 +56,20 @@ interface CacheShape<T> {
 
 /** One corrupt local agent file must not allocate the sidecar/CLI without bound. */
 export const MAX_NATIVE_FILE_BYTES = 64 * 1024 * 1024;
+/** Largest cache file we will read back. */
 export const MAX_NATIVE_CACHE_BYTES = 128 * 1024 * 1024;
+/**
+ * A cache over this size is split into parts (`x.json`, `x.2.json`, …), so
+ * saving or loading never holds one huge string. The part count bounds the
+ * whole cache at 512 MB, about 160k Claude transcripts. Before the split a
+ * cache over 128 MB (about 40k transcripts) was never saved at all.
+ */
+const CACHE_PART_BYTES = 32 * 1024 * 1024;
+export const MAX_NATIVE_CACHE_PARTS = 16;
+/** How often a long pass saves its progress, in case it is interrupted. */
+const CHECKPOINT_INTERVAL_MS = 60_000;
+/** Files stat'd at once; 50k one at a time takes many seconds on a busy disk. */
+const STAT_CONCURRENCY = 32;
 const READ_CHUNK_BYTES = 64 * 1024;
 
 export type CappedTextRead =
@@ -225,25 +240,38 @@ function saveCache<T>(
   writeCacheFile(path, version, files, maxBytes);
 }
 
+/** Path of part `part` (0-based) of a cache: `x.json`, `x.2.json`, `x.3.json`, … */
+function cachePartPath(path: string, part: number): string {
+  return part === 0 ? path : `${path.replace(/\.json$/, "")}.${part + 1}.json`;
+}
+
+/**
+ * Load every part of a cache. Parts need no index: each row is checked against
+ * its file's size and mtime before use, so a part left over from an older save
+ * can only cost a re-read. Earlier parts win, because they are written first.
+ */
 async function loadCacheFile<T>(
   path: string,
   version: number,
   maxBytes: number,
 ): Promise<Record<string, CachedFile<T>>> {
-  try {
-    const read = await readTextFileCapped(path, { maxBytes });
-    if (!read.ok) return {};
-    const parsed = JSON.parse(read.content) as CacheShape<T>;
-    // Caches written before the zone was recorded are assumed to match, so an
-    // upgrade doesn't force every machine through a cold re-read.
-    const sameZone = parsed?.tz === undefined || parsed.tz === cacheTimeZone();
-    if (parsed && parsed.v === version && sameZone && parsed.files && typeof parsed.files === "object") {
-      return parsed.files;
+  let files: Record<string, CachedFile<T>> = {};
+  for (let part = 0; part < MAX_NATIVE_CACHE_PARTS; part++) {
+    const read = await readTextFileCapped(cachePartPath(path, part), { maxBytes });
+    if (!read.ok) break;
+    try {
+      const parsed = JSON.parse(read.content) as CacheShape<T>;
+      // Caches written before the zone was recorded are assumed to match, so an
+      // upgrade doesn't force every machine through a cold re-read.
+      const sameZone = parsed?.tz === undefined || parsed.tz === cacheTimeZone();
+      if (parsed && parsed.v === version && sameZone && parsed.files && typeof parsed.files === "object") {
+        files = part === 0 ? parsed.files : Object.assign(parsed.files, files);
+      }
+    } catch {
+      // Corrupt part: its files are simply read again. Never fatal.
     }
-  } catch {
-    // Missing or corrupt cache: start over. Never fatal.
   }
-  return {};
+  return files;
 }
 
 function writeCacheFile<T>(
@@ -252,23 +280,53 @@ function writeCacheFile<T>(
   files: Record<string, CachedFile<T>>,
   maxBytes: number,
 ): void {
-  let tmp: string | null = null;
   try {
     const dir = dirname(path);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
-    // Atomic replace: a crash mid-write must never leave a truncated JSON that
-    // a later run would half-trust. rename() is atomic on the same volume.
-    tmp = `${path}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
-    const serialized = JSON.stringify({ v: version, tz: cacheTimeZone(), files });
-    if (Buffer.byteLength(serialized, "utf8") > maxBytes) return;
-    writeFileSync(tmp, serialized, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    const head = `${JSON.stringify({ v: version, tz: cacheTimeZone() }).slice(0, -1)},"files":{`;
+    const partBytes = Math.min(maxBytes, CACHE_PART_BYTES);
+    let part = 0;
+    let rows: string[] = [];
+    let bytes = head.length + 2;
+    const flush = () => {
+      writeCachePart(cachePartPath(path, part), `${head}${rows.join(",")}}}`);
+      part += 1;
+      rows = [];
+      bytes = head.length + 2;
+    };
+    for (const [file, row] of Object.entries(files)) {
+      const text = `${JSON.stringify(file)}:${JSON.stringify(row)}`;
+      const size = Buffer.byteLength(text, "utf8") + 1;
+      if (head.length + 2 + size > maxBytes) continue; // could never be read back
+      if (rows.length > 0 && bytes + size > partBytes) {
+        flush();
+        if (part === MAX_NATIVE_CACHE_PARTS) break;
+      }
+      rows.push(text);
+      bytes += size;
+    }
+    if (part === 0 || rows.length > 0) flush();
+    // Drop parts a bigger earlier save left behind.
+    for (; part < MAX_NATIVE_CACHE_PARTS; part++) {
+      unlinkSync(cachePartPath(path, part));
+    }
+  } catch {
+    // Cache persistence is best-effort; the reader still returns correct data.
+    // (The cleanup loop also ends here, at the first part that doesn't exist.)
+  }
+}
+
+/** Atomic replace: a crash mid-write must never leave a truncated JSON that a
+ *  later run would half-trust. rename() is atomic on the same volume. */
+function writeCachePart(path: string, content: string): void {
+  let tmp: string | null = `${path}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  try {
+    writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
     // Explicit chmod also repairs platforms/filesystems that ignored creation mode.
     chmodSync(tmp, 0o600);
     renameSync(tmp, path);
     tmp = null;
-  } catch {
-    // Cache persistence is best-effort; the reader still returns correct data.
   } finally {
     if (tmp) {
       try {
@@ -280,14 +338,43 @@ function writeCacheFile<T>(
   }
 }
 
+/** Identifies one saved version of the cache, to notice another process saving. */
+async function cacheStamp(path: string): Promise<string> {
+  const s = await stat(path).catch(() => null);
+  return s ? `${s.ino}:${s.size}:${s.mtimeMs}` : "";
+}
+
+/** Size and mtime of each file, in order; null when it can't be used. */
+async function statFiles(
+  files: string[],
+  regularOnly: boolean,
+): Promise<Array<{ size: number; mtimeMs: number } | null>> {
+  const out: Array<{ size: number; mtimeMs: number } | null> = [];
+  for (let i = 0; i < files.length; i += STAT_CONCURRENCY) {
+    out.push(...(await Promise.all(files.slice(i, i + STAT_CONCURRENCY).map(async (f) => {
+      try {
+        const s = regularOnly ? await lstat(f) : await stat(f);
+        return regularOnly && !s.isFile() ? null : { size: s.size, mtimeMs: s.mtimeMs };
+      } catch {
+        return null; // vanished between listing and stat
+      }
+    }))));
+  }
+  return out;
+}
+
 export interface FileCacheResult<T> {
   /** Per-file item lists in input-file order, or null when the budget ran out. */
   itemsByFile: T[][] | null;
   /** Files actually READ (parsed) this run — cache hits don't count. */
   filesRead: number;
+  /** Files whose current contents are parsed, from this run or an earlier one. */
+  filesReady: number;
   timedOut: boolean;
-  /** A streaming reader could not complete a file; never submit partial rows. */
+  /** A strict streaming reader could not read some file; never submit partial rows. */
   incomplete?: boolean;
+  /** The files behind `incomplete`. */
+  failed?: string[];
   /** Files skipped because the OS denied read access. Their usage is missing
    *  from `itemsByFile`, so the scan must not be treated as authoritative. */
   permissionDenied?: string[];
@@ -302,12 +389,20 @@ export interface FileCacheResult<T> {
  * files whose (size, mtime) are unchanged, re-parse the rest, persist progress
  * (even on timeout), and return every file's items for the caller to merge.
  *
- * The deadline is only consulted before actual file reads — stats and cache
- * hits are near-free. On timeout the entries parsed so far are SAVED and
- * `itemsByFile` is null: the caller keeps its established "abandon and fall
- * back" semantics (a partial corpus must never be submitted — recent days would
- * be $set to an undercount server-side), but the next run resumes from the
- * persisted progress instead of starting over.
+ * Order matters for a corpus too big for one run. Never-read files are parsed
+ * first and oldest first: old transcripts no longer change, so that work is never
+ * thrown away, and new arrivals queue behind the backlog. Files that changed since
+ * they were cached (live sessions, re-read on every run) come last.
+ *
+ * `deadline` pays for parsing only: time spent loading the cache and stat'ing is
+ * added back. No file starts after it, but one that already started may finish
+ * (up to MAX_BACKGROUND_READ_BUDGET_MS), or a transcript that needs more than a
+ * whole budget would be abandoned and restarted forever.
+ *
+ * On timeout the entries parsed so far are SAVED and `itemsByFile` is null: the
+ * caller keeps its established "abandon and fall back" semantics (a partial
+ * corpus must never be submitted — recent days would be $set to an undercount
+ * server-side), but the next run resumes from the persisted progress.
  */
 export async function readFilesWithCache<T>(opts: {
   files: string[];
@@ -317,8 +412,9 @@ export async function readFilesWithCache<T>(opts: {
    *  file-scoped identifiers (claude's synthetic request keys must never collide
    *  across files or across runs, or the max-wins dedup would merge them). */
   parseFile: (content: string, path: string) => T[];
-  /** Optional bounded streaming parser for transcripts exceeding the text cap. */
-  streamFile?: (path: string) => Promise<
+  /** Optional bounded streaming parser for transcripts exceeding the text cap.
+   *  It must stop at the `deadline` it is given. */
+  streamFile?: (path: string, deadline: number) => Promise<
     { ok: true; items: T[] } | { ok: false; reason: string }
   >;
   /** Use `streamFile` only for files over the text cap; read the rest whole.
@@ -334,109 +430,132 @@ export async function readFilesWithCache<T>(opts: {
   const now = opts.now ?? Date.now;
   const maxFileBytes = Math.max(1, opts.maxFileBytes ?? MAX_NATIVE_FILE_BYTES);
   const maxCacheBytes = Math.max(1, opts.maxCacheBytes ?? MAX_NATIVE_CACHE_BYTES);
+  const setupStartedAt = now();
+  // Taken before the load, so a save that lands during it is noticed too.
+  let stamp = residentFlushMs === null ? await cacheStamp(opts.cachePath) : "";
   const cached = await loadCache<T>(opts.cachePath, opts.version, maxCacheBytes);
-  const fresh: Record<string, CachedFile<T>> = {};
-  const itemsByFile: T[][] = [];
-  const permissionDenied: string[] = [];
-  const skipped: string[] = [];
-  let filesRead = 0;
 
   // Strict streaming (the usage readers): every file goes through streamFile and
-  // any failure aborts the pass. Lenient (streamOversizedOnly): only oversized
+  // any failure fails the pass. Lenient (streamOversizedOnly): only oversized
   // files stream, and a failed one is skipped and reported.
   const strictStream = Boolean(opts.streamFile) && !opts.streamOversizedOnly;
-  for (const f of opts.files) {
-    let size: number;
-    let mtimeMs: number;
-    try {
-      const s = strictStream ? await lstat(f) : await stat(f);
-      if (strictStream && !s.isFile()) throw new Error("Not a regular transcript");
-      size = s.size;
-      mtimeMs = s.mtimeMs;
-    } catch {
-      if (strictStream) {
-        const progress = { ...cached, ...fresh };
-        delete progress[f];
-        saveCache(opts.cachePath, opts.version, progress, maxCacheBytes);
-        return { itemsByFile: null, filesRead, timedOut: false, incomplete: true };
-      }
-      continue; // vanished between listing and stat — skip
+  const stats = await statFiles(opts.files, strictStream);
+
+  const items: Array<T[] | undefined> = new Array(opts.files.length).fill(undefined);
+  // What gets saved: valid rows, plus outdated rows of files not re-read yet.
+  // Only listed files are kept (deleted transcripts must drop out, or their
+  // usage would survive on disk forever).
+  const rows: Record<string, CachedFile<T>> = {};
+  const pending: Array<{ index: number; path: string; size: number; mtimeMs: number; changed: boolean }> = [];
+  const permissionDenied: string[] = [];
+  const skipped: string[] = [];
+  const failed: string[] = [];
+  let filesRead = 0;
+  opts.files.forEach((path, index) => {
+    const s = stats[index];
+    if (!s) {
+      if (strictStream) failed.push(path);
+      return;
     }
-    const streamThis = strictStream || (opts.streamFile !== undefined && size > maxFileBytes);
-    if (!streamThis && size > maxFileBytes) {
+    if (s.size > maxFileBytes && !opts.streamFile) {
       // Never reuse an old cache row for a file that has since become hostile,
       // but report it: its usage is missing from this scan.
-      skipped.push(f);
-      continue;
+      skipped.push(path);
+      return;
     }
-    const hit = cached[f];
-    if (hit && hit.size === size && hit.mtimeMs === mtimeMs) {
-      fresh[f] = hit;
-      itemsByFile.push(hit.items);
-      continue;
+    const hit = cached[path];
+    if (hit) rows[path] = hit;
+    if (hit && hit.size === s.size && hit.mtimeMs === s.mtimeMs) items[index] = hit.items;
+    else pending.push({ index, path, ...s, changed: hit !== undefined });
+  });
+  pending.sort((a, b) => Number(a.changed) - Number(b.changed) || a.mtimeMs - b.mtimeMs);
+
+  const saveProgress = async (): Promise<void> => {
+    // Another run may have saved since we loaded (a background tick during a long
+    // foreground read). Take over what it parsed instead of overwriting it.
+    if (residentFlushMs === null && (await cacheStamp(opts.cachePath)) !== stamp) {
+      const other = await loadCacheFile<T>(opts.cachePath, opts.version, maxCacheBytes);
+      for (const p of pending) {
+        const row = other[p.path];
+        if (items[p.index] || !row || row.size !== p.size || row.mtimeMs !== p.mtimeMs) continue;
+        rows[p.path] = row;
+        items[p.index] = row.items;
+      }
     }
-    if (now() > opts.deadline) {
-      // Persist the progress made so far (keep prior entries for files not yet
-      // revisited this run, so partial passes accumulate monotonic progress).
-      saveCache(opts.cachePath, opts.version, { ...cached, ...fresh }, maxCacheBytes);
-      return { itemsByFile: null, filesRead, timedOut: true };
+    saveCache(opts.cachePath, opts.version, rows, maxCacheBytes);
+    if (residentFlushMs === null) stamp = await cacheStamp(opts.cachePath);
+  };
+
+  const parsingStartedAt = now();
+  const deadline = opts.deadline + (parsingStartedAt - setupStartedAt);
+  const hardStop = Math.max(deadline, parsingStartedAt + MAX_BACKGROUND_READ_BUDGET_MS);
+  let savedAt = parsingStartedAt;
+  let timedOut = false;
+  for (const { index, path, size, mtimeMs } of pending) {
+    const at = now();
+    if (at > deadline) {
+      timedOut = true;
+      break;
     }
-    if (streamThis && opts.streamFile) {
-      const streamed = await opts.streamFile(f).catch(() => ({ ok: false as const, reason: "unreadable" }));
-      if (!streamed.ok && streamed.reason === "permission-denied") {
+    if (at - savedAt >= CHECKPOINT_INTERVAL_MS) {
+      await saveProgress();
+      savedAt = now();
+    }
+    if (items[index]) continue; // another run parsed it meanwhile
+    let parsed: T[];
+    if (opts.streamFile && (strictStream || size > maxFileBytes)) {
+      const streamed = await opts.streamFile(path, hardStop)
+        .catch(() => ({ ok: false as const, reason: "unreadable" }));
+      if (!streamed.ok) {
+        // Never trust a partial parse, nor the outdated row of a file that
+        // couldn't be read again.
+        delete rows[path];
+        if (streamed.reason === "timed-out") {
+          timedOut = true;
+          break;
+        }
         // One unreadable transcript must not disable the whole reader. Skip it
         // WITHOUT caching anything, so a later chmod/chown (which changes
-        // neither size nor mtime) is picked up on the very next run.
-        permissionDenied.push(f);
+        // neither size nor mtime) is picked up on the very next run. Any other
+        // failure fails a strict pass, but the remaining files are still parsed
+        // and cached so that one bad file doesn't hold back the backlog.
+        if (streamed.reason === "permission-denied") permissionDenied.push(path);
+        else (strictStream ? failed : skipped).push(path);
         continue;
       }
-      if (!streamed.ok && !strictStream && streamed.reason !== "timed-out") {
-        skipped.push(f);
+      parsed = streamed.items;
+    } else {
+      const read = await readTextFileCapped(path, { maxBytes: maxFileBytes, deadline: hardStop, now });
+      if (!read.ok) {
+        delete rows[path];
+        if (read.reason === "timed-out") {
+          timedOut = true;
+          break;
+        }
+        // Unreadable/oversized: skip, drop the stale cache entry, and report it.
+        skipped.push(path);
         continue;
       }
-      if (!streamed.ok) {
-        // Preserve completed files for the next pass, but never trust a partial
-        // parse (nor a stale cached row for the changed, incomplete file).
-        const progress = { ...cached, ...fresh };
-        delete progress[f];
-        saveCache(opts.cachePath, opts.version, progress, maxCacheBytes);
-        return { itemsByFile: null, filesRead, timedOut: streamed.reason === "timed-out", incomplete: true };
-      }
-      fresh[f] = { size, mtimeMs, items: streamed.items };
-      itemsByFile.push(streamed.items);
-      filesRead += 1;
-      continue;
+      parsed = opts.parseFile(read.content, path);
     }
-    const read = await readTextFileCapped(f, {
-      maxBytes: maxFileBytes,
-      deadline: opts.deadline,
-      now,
-    });
-    if (!read.ok) {
-      if (read.reason === "timed-out") {
-        saveCache(opts.cachePath, opts.version, { ...cached, ...fresh }, maxCacheBytes);
-        return { itemsByFile: null, filesRead, timedOut: true };
-      }
-      // Unreadable/oversized: skip, drop the stale cache entry, and report it.
-      skipped.push(f);
-      continue;
-    }
-    const items = opts.parseFile(read.content, f);
     // Stat was taken BEFORE the read: if the file grew in between, the recorded
     // mtime is older than the content we parsed — the next run simply re-reads
     // it. Never the reverse (a recorded mtime newer than the parsed content).
-    fresh[f] = { size, mtimeMs, items };
-    itemsByFile.push(items);
+    rows[path] = { size, mtimeMs, items: parsed };
+    items[index] = parsed;
     filesRead += 1;
   }
 
-  // Completed pass: persist ONLY files that still exist (deleted transcripts
-  // must drop out, or their usage would survive on disk forever).
-  saveCache(opts.cachePath, opts.version, fresh, maxCacheBytes);
+  const done = !timedOut && failed.length === 0;
+  if (done) saveCache(opts.cachePath, opts.version, rows, maxCacheBytes);
+  else await saveProgress();
+  const ready = items.filter((i): i is T[] => i !== undefined);
   return {
-    itemsByFile,
+    itemsByFile: done ? ready : null,
     filesRead,
-    timedOut: false,
+    filesReady: ready.length,
+    timedOut,
+    ...(failed.length > 0 ? { incomplete: true, failed } : {}),
     ...(permissionDenied.length > 0 ? { permissionDenied } : {}),
     ...(skipped.length > 0 ? { skipped } : {}),
   };

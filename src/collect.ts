@@ -25,11 +25,12 @@ import { collectCursor } from "./cursor.js";
 import {
   collectClaudeNative,
   resolveClaudeConfigRoots,
-  NATIVE_READ_BUDGET_MS,
+  type IncompleteRead,
   type NativeCollectResult,
 } from "./native/claude.js";
 import { collectCodexNative } from "./native/codex.js";
 import { collectDevinNative, DEVIN_TOOL } from "./native/devin.js";
+import { NATIVE_READ_BUDGET_MS, readBudgetMs } from "./native/read-budget.js";
 import { plausibleUsageDate } from "./native/usage-date.js";
 import { collectVscodeAgent, VSCODE_AGENTS } from "./native/vscode-agents.js";
 import { collectTokscaleExtras } from "./tokscale.js";
@@ -78,7 +79,8 @@ export const CCUSAGE_TIMEOUT_MS = 25_000;
  * a fallback that gives up sooner than the reader it replaces can never rescue
  * the run it exists for. (With the old shared 25s cap against a 45s reader, a
  * corpus too big for the reader was by construction too big for the fallback —
- * and Claude Code vanished from the payload entirely.)
+ * and Claude Code vanished from the payload entirely.) A run with a longer read
+ * budget (see read-budget.ts) passes that instead.
  */
 export const CCUSAGE_FALLBACK_TIMEOUT_MS = NATIVE_READ_BUDGET_MS;
 
@@ -513,6 +515,9 @@ export interface CollectResult {
   /** Claude Code transcripts skipped because read access was denied (local paths;
    *  shown in the terminal only, never submitted). */
   unreadableClaudeFiles?: string[];
+  /** Set when Claude Code usage is MISSING from `entries` because its transcripts
+   *  could not all be read this run (shown locally, never submitted). */
+  incompleteClaude?: IncompleteRead;
 }
 
 export function codexReplayTombstoneDates(
@@ -1103,8 +1108,11 @@ export function isAuthoritativeScan(
 /** Run ccusage for every known source, add Cursor, and merge the results. */
 export async function collectAll(
   onProgress?: ProgressFn,
-  opts?: { offline?: boolean },
+  opts?: { offline?: boolean; background?: boolean },
 ): Promise<CollectResult> {
+  // One budget for every local read of this run. Someone watching a foreground
+  // run gets a longer one than the 15-minute background sync.
+  const budgetMs = readBudgetMs(process.env, { background: opts?.background ?? false });
   // Freshen the pricing table BEFORE any reader prices an entry (24h disk
   // cache, ~5s network cap on a cold day, silent fallback to the baked
   // snapshot). This is what keeps costUSD current on already-installed CLIs.
@@ -1135,11 +1143,16 @@ export async function collectAll(
   // days that DO get submitted. Mark it like a timeout (`timedOut: true`) so the
   // anti-regression guard below treats the run as partial and re-attaches the
   // last-good requestCount instead of emitting a zero that reads as forgery.
-  const nativeClaudeTask = collectClaudeNative().catch(
-    () =>
-      ({ entries: [], found: false, filesScanned: 0, timedOut: true }) as NativeCollectResult,
+  const nativeClaudeTask = collectClaudeNative(process.env, { budgetMs }).catch(
+    (): NativeCollectResult => ({
+      entries: [],
+      found: false,
+      filesScanned: 0,
+      timedOut: true,
+      incomplete: { filesReady: 0, filesTotal: 0, outOfTime: false, failed: [] },
+    }),
   );
-  const nativeCodexTask = collectCodexNative().catch(
+  const nativeCodexTask = collectCodexNative(process.env, { budgetMs }).catch(
     () =>
       ({ entries: [], found: false, filesScanned: 0, timedOut: true }) as NativeCollectResult,
   );
@@ -1215,7 +1228,7 @@ export async function collectAll(
   // these). Async + yielding, so the loading bar keeps moving while it scans.
   // Per-session message counts join onto the session rollups by sessionId
   // (ccusage's session id is the transcript uuid).
-  const attributionTask = collectAttribution().then((a) => {
+  const attributionTask = collectAttribution(process.env, { budgetMs }).then((a) => {
     tick();
     return a;
   });
@@ -1233,14 +1246,14 @@ export async function collectAll(
     timedOut: true,
   });
   const vscodeTasks = VSCODE_AGENTS.map((a) =>
-    collectVscodeAgent({ tool: a.tool, extIds: a.extIds })
+    collectVscodeAgent({ tool: a.tool, extIds: a.extIds, budgetMs })
       .catch(bailed)
       .then((r) => {
         tick();
         return { tool: a.tool, result: r };
       }),
   );
-  const continueTask = collectContinue()
+  const continueTask = collectContinue({ budgetMs })
     .catch(bailed)
     .then((r) => {
       tick();
@@ -1250,7 +1263,7 @@ export async function collectAll(
   // one offline `tokscale graph` pass restricted to clients no other reader
   // covers. Best effort — a no-op when tokscale isn't installed for this
   // platform, and a failure or timeout contributes nothing.
-  const devinTask = collectDevinNative()
+  const devinTask = collectDevinNative({ budgetMs })
     .catch(bailed)
     .then((r) => {
       tick();
@@ -1314,7 +1327,7 @@ export async function collectAll(
       [...prefixArgs, source, "daily", "--json", "--offline"],
       // For Claude, force ccusage to scan both config roots (dual-dir hardening).
       source === "claude" ? ccusageClaudeEnv() : undefined,
-      CCUSAGE_FALLBACK_TIMEOUT_MS,
+      Math.max(CCUSAGE_FALLBACK_TIMEOUT_MS, budgetMs),
     );
     if (source === "codex") codexReplayReadSucceeded = json !== null;
     fallbacks.set(source, json ? mapCcusageDaily(source, json) : []);
@@ -1456,6 +1469,12 @@ export async function collectAll(
     attributionComplete: complete,
     ...(nativeClaude.permissionDenied
       ? { unreadableClaudeFiles: nativeClaude.permissionDenied }
+      : {}),
+    // A partial Claude total is never submitted: the server rewrites recent days
+    // with whatever arrives, so it would replace correct numbers with lower ones.
+    // Say so instead, unless ccusage managed to read the whole history.
+    ...(nativeClaude.incomplete && !fallbacks.get("claude")?.length
+      ? { incompleteClaude: nativeClaude.incomplete }
       : {}),
   };
 }

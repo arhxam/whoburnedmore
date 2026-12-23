@@ -32,8 +32,8 @@ import { join } from "node:path";
 import type { DailyUsageEntry } from "../shared.js";
 import { estimateCostUSD } from "../pricing.js";
 import type { NativeCollectResult } from "./claude.js";
-import { NATIVE_READ_BUDGET_MS } from "./claude.js";
 import { nativeCachePath, readFilesWithCache } from "./file-cache.js";
+import { readBudgetMs } from "./read-budget.js";
 import { localUsageDate } from "./usage-date.js";
 
 /** Known Cline-lineage agents that use the globalStorage `tasks/*` layout. */
@@ -322,7 +322,7 @@ export async function collectVscodeAgent(
     cachePath: opts.cachePath ?? nativeCachePath(`vscode-${opts.tool}`, env),
     version: VSCODE_CACHE_VERSION,
     parseFile: (content) => parseVscodeAgentMessages(opts.tool, content).map(entryToRow),
-    deadline: now() + (opts.budgetMs ?? NATIVE_READ_BUDGET_MS),
+    deadline: now() + (opts.budgetMs ?? readBudgetMs(env)),
     now,
   });
   if (!res.itemsByFile) {

@@ -69,7 +69,14 @@ import {
   updateNoticeLines,
 } from "./version-check.js";
 import { renderDashboardHtml, writeLocalDashboard } from "./local-dashboard.js";
-import { scopeWarningLines, sanitizeServerText, signedInNextStepLines, syncSummaryLine } from "./output.js";
+import {
+  incompleteClaudeLines,
+  incompleteClaudeLogLine,
+  scopeWarningLines,
+  sanitizeServerText,
+  signedInNextStepLines,
+  syncSummaryLine,
+} from "./output.js";
 import { publishLocal } from "./publish.js";
 
 const require = createRequire(import.meta.url);
@@ -254,7 +261,7 @@ async function run(flags: Flags): Promise<void> {
     : refreshLatestVersion({ signal: versionCheckAbort.signal }).catch(() => null);
   let collected;
   try {
-    collected = await collectAll(progress.onProgress, { offline: flags.local });
+    collected = await collectAll(progress.onProgress, { offline: flags.local, background: flags.quiet });
   } finally {
     progress.stop();
   }
@@ -280,6 +287,17 @@ async function run(flags: Flags): Promise<void> {
       pc.dim("    Their usage isn't counted until you fix the file's owner or permissions (often left by `sudo claude`)."),
     );
   }
+  // Claude rows withheld because its transcripts aren't all read yet. Always say
+  // so (background runs log it), but keep exit code 0: the other tools' usage is
+  // still sent, and a failing exit would mark every scheduled run as broken.
+  const { incompleteClaude } = collected;
+  const warnIncompleteClaude = () => {
+    if (!incompleteClaude) return;
+    console.log();
+    for (const line of incompleteClaudeLines(incompleteClaude)) console.log(pc.yellow(line));
+  };
+  if (incompleteClaude && flags.quiet) console.log(incompleteClaudeLogLine(incompleteClaude));
+  else if (!flags.dryRun) warnIncompleteClaude();
   const {
     entries,
     codexReplayTombstoneDates,
@@ -290,6 +308,10 @@ async function run(flags: Flags): Promise<void> {
     agent,
     attributionComplete,
   } = collected;
+  if (entries.length === 0 && incompleteClaude) {
+    if (flags.dryRun) warnIncompleteClaude();
+    return; // not "no usage found": it was found, but isn't readable in full yet
+  }
   if (entries.length === 0) {
     console.log();
     console.log("  Nothing to burn yet — no local usage found from any coding agent.");
@@ -336,6 +358,7 @@ async function run(flags: Flags): Promise<void> {
       // creates one, binds it to your account, and adds its hash to the payload.
       console.log(pc.dim("\n  (A first real run also binds this machine to your account and adds a deviceKeyHash.)"));
     }
+    warnIncompleteClaude(); // after the payload, which can be thousands of lines
     return;
   }
 

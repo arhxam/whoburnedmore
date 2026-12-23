@@ -115,6 +115,7 @@ const FORWARDED_ENV_VARS = [
   "XDG_CONFIG_HOME", // base for the default config dir
   "CLAUDE_CONFIG_DIR", // a primary usage-collection source
   "DEVIN_SESSIONS_DIR", // Devin's data root override (native/devin.ts)
+  "WHOBURNEDMORE_READ_BUDGET_MS", // read budget for big histories (native/read-budget.ts)
   "WHOBURNEDMORE_VERSION_CHECK_OFFLINE", // opt-out of the daily npm version check
   // Usage is bucketed by local calendar day and the native parse caches record
   // the zone: a shell TZ that differs from the system zone must reach the
