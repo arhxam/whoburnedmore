@@ -495,6 +495,55 @@ export function resolveCcusageBin(): { cmd: string; prefixArgs: string[] } {
   return { cmd: binPath, prefixArgs: [] };
 }
 
+export interface CcusageProblem {
+  /** `<platform>-<arch>`, as ccusage names its native packages. */
+  target: string;
+  /** `unsupported`: ccusage has no build for it. `missing`: npm skipped the build. */
+  reason: "unsupported" | "missing";
+}
+
+/**
+ * Why ccusage can't run here, or null when its native binary is installed. The
+ * npm package is only a launcher; the reader is a per-platform optional
+ * dependency, so an unsupported system (Termux) or `--omit=optional` still
+ * installs cleanly and then every ccusage source silently reads as empty.
+ */
+export function ccusageProblem(opts?: {
+  platform?: string;
+  arch?: string;
+  resolvePackage?: (name: string) => string;
+}): CcusageProblem | null {
+  const target = `${opts?.platform ?? process.platform}-${opts?.arch ?? process.arch}`;
+  const name = `@ccusage/ccusage-${target}`;
+  const require = createRequire(import.meta.url);
+  const { optionalDependencies } = require("ccusage/package.json") as {
+    optionalDependencies?: Record<string, string>;
+  };
+  if (!optionalDependencies?.[name]) return { target, reason: "unsupported" };
+  const resolvePackage =
+    opts?.resolvePackage ?? createRequire(require.resolve("ccusage/package.json")).resolve;
+  try {
+    resolvePackage(`${name}/package.json`);
+    return null;
+  } catch {
+    return { target, reason: "missing" };
+  }
+}
+
+/** Tell the user which agents are left out, first line the warning itself. */
+export function ccusageNoticeLines({ target, reason }: CcusageProblem): string[] {
+  return [
+    `  ⚠ Codex, Gemini CLI, opencode and other agents read by ccusage are not counted: ${
+      reason === "unsupported"
+        ? `it has no build for ${target}.`
+        : `its ${target} package isn't installed.`
+    }`,
+    reason === "unsupported"
+      ? "    Claude Code and the agents we read ourselves still are."
+      : "    npm skipped an optional dependency. Reinstall with them on (`npm config get omit` should not say optional).",
+  ];
+}
+
 export interface CollectResult {
   entries: DailyUsageEntry[];
   /** Targeted replay-only Codex dates, emitted only after both readers complete safely. */

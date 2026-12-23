@@ -252,9 +252,25 @@ export function resolveNodePath(opts?: {
   return execPath;
 }
 
-function isUsableNpm(p: string): boolean {
+/** The node that `#!/usr/bin/env node` finds under the scheduled job's PATH. */
+function scheduledNode(npmPath: string): string | undefined {
+  return syncPathEnv(npmPath).split(":").map((dir) => posix.join(dir, "node")).find((p) => existsSync(p));
+}
+
+/**
+ * True if the scheduled job could run through this npm. The job gets npm's own
+ * directory first on PATH, not the user's shell PATH, so its node decides: a
+ * distro npm (Ubuntu 24.04 ships Node 18) works in a shell where nvm's newer
+ * node comes first, then fails every background tick with "needs Node 20+".
+ */
+export function isUsableNpm(p: string): boolean {
   if (!existsSync(p)) return false;
-  const res = spawnSync(p, ["--version"], { encoding: "utf8" });
+  const node = scheduledNode(p);
+  if (!node || !isUsableNode(node)) return false;
+  const res = spawnSync(p, ["--version"], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: syncPathEnv(p) },
+  });
   return res.status === 0;
 }
 
@@ -355,6 +371,11 @@ export function reconcileAction(state: DriftState): "install" | "noop" {
   return state === "ok" ? "noop" : "install";
 }
 
+/** Is there a scheduler we can install into here? Not on Android (Termux). */
+export function autoSyncSupported(os: NodeJS.Platform | string = platform()): boolean {
+  return os === "darwin" || os === "linux" || os === "win32";
+}
+
 /** Install the background sync for the current platform. Returns a human description. */
 export function installAutoSync(): string {
   const os = platform();
@@ -394,7 +415,9 @@ export function installAutoSync(): string {
     installWindowsSync(windowsSyncOptions());
     return `windowless scheduled task installed, syncing every ${syncIntervalLabel()} while signed in (log: ${syncLogPath()})`;
   }
-  throw new Error(`auto-sync is not supported on ${os}`);
+  throw new Error(
+    `background sync is not supported on ${os}. Keep \`npx whoburnedmore daemon\` running instead.`,
+  );
 }
 
 /**

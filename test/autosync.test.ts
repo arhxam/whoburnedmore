@@ -1,5 +1,7 @@
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -9,12 +11,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  autoSyncSupported,
   buildLaunchdPlist,
   buildSystemdService,
   buildSystemdTimer,
   CRON_MARKER,
   cronSchedule,
   isAutoSyncCronLine,
+  isUsableNpm,
   runningInsideLaunchAgent,
   expectedLinuxCronLine,
   plistDrift,
@@ -417,6 +421,52 @@ describe("resolveNpmPath (stable npm path)", () => {
       platform: "win32",
     });
     expect(got).toBe("C:\\Program Files\\nodejs\\npm.cmd");
+  });
+});
+
+// Generous timeout: macOS can take seconds to vet a brand-new executable.
+describe.skipIf(process.platform === "win32")("isUsableNpm", { timeout: 30_000 }, () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "wbm-npm-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const bin = (name: string, prints: string, sub = "") => {
+    mkdirSync(join(dir, sub), { recursive: true });
+    const path = join(dir, sub, name);
+    writeFileSync(path, `#!/bin/sh\necho ${prints}\n`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+
+  it("rejects a distro npm whose own node is too old for the CLI", () => {
+    // Ubuntu 24.04 with nvm: /usr/bin/npm runs fine from the user's shell, but
+    // the scheduled job puts /usr/bin first and every tick died on Node 18.
+    const npm = bin("npm", "9.2.0");
+    bin("node", "v18.19.1");
+    expect(isUsableNpm(npm)).toBe(false);
+  });
+
+  it("accepts an npm that has a supported node beside it", () => {
+    const npm = bin("npm", "10.9.0");
+    bin("node", "v22.24.0");
+    expect(isUsableNpm(npm)).toBe(true);
+  });
+
+  it("falls through to the running node's npm", () => {
+    const distro = bin("npm", "9.2.0", "distro");
+    bin("node", "v18.19.1", "distro");
+    const nvm = bin("npm", "10.9.0", "nvm");
+    const execPath = bin("node", "v22.24.0", "nvm");
+    expect(resolveNpmPath({ candidates: [distro], execPath, platform: "linux" })).toBe(nvm);
+  });
+});
+
+describe("autoSyncSupported", () => {
+  it("is false on Android, where Termux has no scheduler we install into", () => {
+    expect(autoSyncSupported("android")).toBe(false);
+    for (const os of ["darwin", "linux", "win32"]) expect(autoSyncSupported(os)).toBe(true);
   });
 });
 

@@ -50,6 +50,12 @@ describe("buildStatusReport (status command)", () => {
     expect(missing).toContain("run `npx whoburnedmore` to set it up");
   });
 
+  it("points at the daemon where there is no scheduler to install into (Termux)", () => {
+    const out = buildStatusReport(base({ supported: false, installed: false, loaded: false })).join("\n");
+    expect(out).toContain("npx whoburnedmore daemon");
+    expect(out).not.toContain("to set it up");
+  });
+
   it("flags an agent that is installed but not loaded", () => {
     const out = buildStatusReport(base({ loaded: false })).join("\n");
     expect(out).toContain("NOT loaded");

@@ -3,6 +3,8 @@ import {
   capByTokens,
   ccusageClaudeEnv,
   ccusageFallbackSources,
+  ccusageNoticeLines,
+  ccusageProblem,
   CCUSAGE_AGGREGATE_TIMEOUT_MS,
   CCUSAGE_FALLBACK_TIMEOUT_MS,
   CCUSAGE_TIMEOUT_MS,
@@ -1080,5 +1082,27 @@ describe("tokens ccusage reports only in a day's total", () => {
     const entries = mapCcusageDaily("opencode", { daily: [day] });
     expect(entries).toHaveLength(1);
     expect(entries[0].outputTokens).toBe(300);
+  });
+});
+
+describe("ccusageProblem", () => {
+  const notInstalled = () => {
+    throw new Error("MODULE_NOT_FOUND");
+  };
+
+  it("reports a platform ccusage has no build for (Termux)", () => {
+    const problem = ccusageProblem({ platform: "android", arch: "arm64" });
+    expect(problem).toEqual({ target: "android-arm64", reason: "unsupported" });
+    expect(ccusageNoticeLines(problem!)[0]).toContain("no build for android-arm64");
+  });
+
+  it("reports a supported platform whose optional package npm skipped", () => {
+    const problem = ccusageProblem({ platform: "linux", arch: "x64", resolvePackage: notInstalled });
+    expect(problem).toEqual({ target: "linux-x64", reason: "missing" });
+    expect(ccusageNoticeLines(problem!).join("\n")).toContain("omit");
+  });
+
+  it("is quiet when the native package is there", () => {
+    expect(ccusageProblem({ platform: "linux", arch: "x64", resolvePackage: (name) => name })).toBeNull();
   });
 });

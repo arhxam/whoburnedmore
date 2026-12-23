@@ -33,6 +33,12 @@ jobs:
       - run: npm run build
       - run: npx vitest run test/windows-autosync.test.ts test/autosync.test.ts test/native-claude-large.test.ts test/native-claude.test.ts test/native-cache.test.ts test/native-read-budget.test.ts
       - run: npm run smoke:package
+      # Interactive runs draw a progress bar that piped tests never reach.
+      # node-pty (ConPTY) is a CI-only tool, installed outside the package.
+      - run: npm install --prefix "$RUNNER_TEMP/pty" --no-save node-pty@1.1.0
+        shell: bash
+      - run: node scripts/smoke-terminal.mjs "$RUNNER_TEMP/pty"
+        shell: bash
   macos-regression:
     # Keep macOS coverage on the Intel pool while hosted ARM capacity is constrained.
     runs-on: macos-15-intel

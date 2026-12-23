@@ -2,6 +2,7 @@ import {
   autoSyncDrift,
   autoSyncInstalled,
   autoSyncLoaded,
+  autoSyncSupported,
   CLI_VERSION,
   resolveNodePath,
   SYNC_INTERVAL_MINUTES,
@@ -13,6 +14,8 @@ import { loadConfig } from "./config.js";
 import { isNewerVersion, readLatestVersionCacheSync, updateNoticeLines } from "./version-check.js";
 
 export interface StatusInput {
+  /** False where we have no scheduler to install into (Android). Default true. */
+  supported?: boolean;
   installed: boolean;
   loaded: boolean;
   drift: DriftState;
@@ -53,9 +56,11 @@ export function buildStatusReport(s: StatusInput): string[] {
   lines.push(
     s.installed
       ? `  • Background agent: installed${s.loaded ? " and loaded" : " but NOT loaded with the scheduler"}`
-      : s.optedOut
-        ? "  • Background agent: off (turned off with `uninstall-sync`) — run `npx whoburnedmore install-sync` to turn it back on"
-        : "  • Background agent: NOT installed — run `npx whoburnedmore` to set it up",
+      : s.supported === false
+        ? "  • Background agent: not available on this system — keep `npx whoburnedmore daemon` running instead"
+        : s.optedOut
+          ? "  • Background agent: off (turned off with `uninstall-sync`) — run `npx whoburnedmore install-sync` to turn it back on"
+          : "  • Background agent: NOT installed — run `npx whoburnedmore` to set it up",
   );
   if (s.installed && s.drift !== "ok") {
     lines.push(
@@ -112,6 +117,7 @@ export function agentStatusReport(now: number = Date.now()): string[] {
   const nodePath = resolveNodePath();
   const versionCache = readLatestVersionCacheSync();
   return buildStatusReport({
+    supported: autoSyncSupported(),
     installed: autoSyncInstalled(),
     loaded: autoSyncLoaded(),
     drift: autoSyncDrift(),
