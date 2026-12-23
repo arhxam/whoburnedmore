@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { appendFile, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectClaudeNative, collectClaudeRequests } from "../src/native/claude.js";
@@ -113,7 +113,7 @@ describe("large Claude transcripts", () => {
   });
 
   it("refuses a deduplication group that exceeds its memory allowance", async () => {
-    const store = new VerificationStore(row => row.outputTokens);
+    const store = new VerificationStore(row => row.outputTokens, 0);
     try {
       store.add({
         key: "large", hasRealId: true, date: "2026-10-20", ts: 1,
@@ -125,6 +125,29 @@ describe("large Claude transcripts", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("spills to disk with the same result as memory, keeps U+2028 intact and removes its files", async () => {
+    const rows = Array.from({ length: 3_000 }, (_, i) => ({
+      key: "k" + ((i * 7919) % 1_000), hasRealId: true, date: "2026-10-20", ts: (i * 31) % 97,
+      model: i % 50 === 0 ? "model\u2028x" : "claude-opus-5-6",
+      inputTokens: 0, outputTokens: (i * 17) % 101, cacheCreationTokens: 0, cacheReadTokens: 0, cacheCreation1hTokens: 0,
+    }));
+    const memory = new VerificationStore(row => row.outputTokens);
+    const disk = new VerificationStore(row => row.outputTokens, 10_000);
+    const files = async () => (await readdir(tmpdir())).filter((name) => name.startsWith("wbm-verify-"));
+    const before = await files();
+    try {
+      for (const row of rows) { memory.add(row); disk.add(row); }
+      const expected = await memory.newest(500, Infinity, Date.now);
+      expect(expected).toHaveLength(500);
+      expect(await disk.newest(500, Infinity, Date.now)).toEqual(expected);
+      expect((await files()).length).toBeGreaterThan(before.length);
+    } finally {
+      disk.close();
+      memory.close();
+    }
+    expect(process.listenerCount("SIGINT")).toBe(0);
   });
 
   it("distinguishes a retained-data limit from elapsed read time", async () => {

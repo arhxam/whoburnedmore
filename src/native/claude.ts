@@ -23,7 +23,7 @@
  * This module is split into a PURE core (`aggregateClaudeLines`) that the unit
  * tests drive with fixtures, and a thin filesystem wrapper (`collectClaudeNative`).
  */
-import { VerificationStore, VerificationMemoryError } from "./verification-store.js";
+import { VerificationStore, VerificationMemoryError, VerificationStorageError } from "./verification-store.js";
 import { realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -527,6 +527,13 @@ export async function collectClaudeNative(
   };
 }
 
+export type VerifyFailureReason = "memory-budget" | "unreadable" | "too-large" | "temp-storage";
+
+function verifyFailureReason(error: unknown): VerifyFailureReason {
+  if (error instanceof ClaudeRequestBudgetError || error instanceof VerificationMemoryError) return "memory-budget";
+  return error instanceof VerificationStorageError ? "temp-storage" : "unreadable";
+}
+
 /**
  * Per-request skeleton for `whoburnedmore verify`: the DEDUPED provider requests
  * (each carrying its timestamp), NOT aggregated to daily. Reuses the exact same
@@ -539,7 +546,7 @@ export async function collectClaudeNative(
 export async function collectClaudeRequests(
   env = process.env,
   opts: { budgetMs?: number; now?: () => number; maxFileBytes?: number; maxRequestBytes?: number } = {},
-): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean; failureReason?: "memory-budget" | "unreadable" | "too-large" }> {
+): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean; failureReason?: VerifyFailureReason }> {
   const dirs = resolveClaudeProjectDirs(env);
   const files: string[] = [];
   for (const dir of dirs) files.push(...(await listJsonl(dir)));
@@ -552,8 +559,7 @@ export async function collectClaudeRequests(
     disk = opts.maxRequestBytes === undefined ? new VerificationStore(reqTokens) : undefined;
     const acc: ClaudeAccumulator = new Map();
     const accumulate = boundedLineAccumulator(acc, opts.maxRequestBytes);
-    let memoryExceeded = false;
-    let accumulationFailed = false;
+    let accumulationFailure: VerifyFailureReason | undefined;
     const onLine = (line: string) => {
       try {
         if (disk) {
@@ -563,8 +569,7 @@ export async function collectClaudeRequests(
           accumulate(line);
         }
       } catch (error) {
-        accumulationFailed = true;
-        memoryExceeded = error instanceof ClaudeRequestBudgetError;
+        accumulationFailure = verifyFailureReason(error);
         throw error;
       }
     };
@@ -579,8 +584,8 @@ export async function collectClaudeRequests(
         now,
         skipOversizedLine: isUsageFreeClaudeLine,
       });
-      if (accumulationFailed) {
-        return { requests: [], found: false, failureReason: memoryExceeded ? "memory-budget" : "unreadable" };
+      if (accumulationFailure) {
+        return { requests: [], found: false, failureReason: accumulationFailure };
       }
       if (!read.ok && read.reason === "permission-denied") {
         // Denied at open, so no partial lines were consumed. Keep verifying the
@@ -600,12 +605,10 @@ export async function collectClaudeRequests(
     if (now() > deadline) return { requests: [], found: false, timedOut: true };
     return { requests, found: true, ...(skipped ? { timedOut: true } : {}) };
   } catch (error) {
-    if (error instanceof VerificationMemoryError) {
-      return { requests: [], found: false, failureReason: "memory-budget" };
-    }
-    return now() > deadline
+    const failureReason = verifyFailureReason(error);
+    return failureReason === "unreadable" && now() > deadline
       ? { requests: [], found: false, timedOut: true }
-      : { requests: [], found: false, failureReason: "unreadable" };
+      : { requests: [], found: false, failureReason };
   } finally {
     try {
       disk?.close();
