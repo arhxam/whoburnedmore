@@ -1048,3 +1048,37 @@ describe("ccusage mapping robustness", () => {
     expect(isRetryableCcusageFailure({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" })).toBe(false);
   });
 });
+
+describe("tokens ccusage reports only in a day's total", () => {
+  const day = {
+    date: "2026-06-10",
+    inputTokens: 1000,
+    outputTokens: 300,
+    cacheCreationTokens: 0,
+    cacheReadTokens: 5000,
+    totalTokens: 7000,
+    totalCost: 0.5,
+    modelsUsed: ["m1"],
+    modelBreakdowns: [
+      { modelName: "m1", inputTokens: 1000, outputTokens: 300, cacheReadTokens: 5000, cost: 0.5 },
+    ],
+  };
+
+  it("counts Antigravity thinking as output without changing the cost", () => {
+    const entries = mapCcusageDaily("antigravity", { daily: [day] });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ model: "m1", outputTokens: 1000, costUSD: 0.5 });
+  });
+
+  it("adds nothing when Antigravity's buckets already make up the total", () => {
+    const entries = mapCcusageDaily("antigravity", { daily: [{ ...day, totalTokens: 6300 }] });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].outputTokens).toBe(300);
+  });
+
+  it("leaves other sources' unexplained remainder out", () => {
+    const entries = mapCcusageDaily("opencode", { daily: [day] });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].outputTokens).toBe(300);
+  });
+});
