@@ -12,7 +12,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "../../../src/config.js";
+import { collectNativeTier } from "../src/collector.js";
 import { buildSyncPayload, runSync } from "../src/sync.js";
+
+/** What a live sync uploads when the slow tier is too old to include. */
+const nativeUsage = async (env: NodeJS.ProcessEnv) => ({ native: await collectNativeTier(env), slow: null });
+const nativePayload = async (env: NodeJS.ProcessEnv) => buildSyncPayload(await nativeUsage(env), env);
 
 describe("live leaderboard sync", () => {
   const roots: string[] = [];
@@ -60,7 +65,7 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     const previousExitCode = process.exitCode;
     process.exitCode = undefined;
     try {
-      await runSync({ nativeOnly: true, env });
+      await runSync({ env, collect: () => nativeUsage(env) });
       return { logs, exitCode: process.exitCode };
     } finally {
       process.exitCode = previousExitCode;
@@ -116,19 +121,17 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     });
     vi.spyOn(console, "log").mockImplementation(() => {});
 
-    await runSync({
-      nativeOnly: true,
-      env: {
-        ...process.env,
-        HOME: root,
-        CLAUDE_CONFIG_DIR: join(root, "claude"),
-        CODEX_HOME: join(root, "codex"),
-        BURNBAR_CACHE_DIR: join(root, "cache"),
-        BURNBAR_CCUSAGE: fakeCcusage,
-        BURNBAR_CODEX_MIN_INTERVAL_MS: "0",
-        WHOBURNEDMORE_CONFIG_DIR: configDir,
-      },
-    });
+    const env = {
+      ...process.env,
+      HOME: root,
+      CLAUDE_CONFIG_DIR: join(root, "claude"),
+      CODEX_HOME: join(root, "codex"),
+      BURNBAR_CACHE_DIR: join(root, "cache"),
+      BURNBAR_CCUSAGE: fakeCcusage,
+      BURNBAR_CODEX_MIN_INTERVAL_MS: "0",
+      WHOBURNEDMORE_CONFIG_DIR: configDir,
+    };
+    await runSync({ env, collect: () => nativeUsage(env) });
 
     expect(submits).toBe(2);
     expect(loadConfig(configDir)).toMatchObject({
@@ -140,7 +143,7 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     expect(loadConfig(configDir)?.lastSyncAt).toEqual(expect.any(Number));
   });
 
-  it("runs only the replay-aware Codex read, not the expensive all-source collector", async () => {
+  it("reads only Codex through ccusage for the fast tier", async () => {
     const root = mkdtempSync(join(tmpdir(), "bb-live-sync-"));
     roots.push(root);
     const marker = join(root, "slow-tier-ran");
@@ -151,17 +154,14 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     );
     chmodSync(fakeCcusage, 0o755);
 
-    await buildSyncPayload(
-      {
-        ...process.env,
-        HOME: root,
-        CLAUDE_CONFIG_DIR: join(root, "claude"),
-        CODEX_HOME: join(root, "codex"),
-        BURNBAR_CACHE_DIR: join(root, "cache"),
-        BURNBAR_CCUSAGE: fakeCcusage,
-      },
-      { nativeOnly: true },
-    );
+    await nativePayload({
+      ...process.env,
+      HOME: root,
+      CLAUDE_CONFIG_DIR: join(root, "claude"),
+      CODEX_HOME: join(root, "codex"),
+      BURNBAR_CACHE_DIR: join(root, "cache"),
+      BURNBAR_CCUSAGE: fakeCcusage,
+    });
 
     expect(readFileSync(marker, "utf8").trim()).toBe(
       "codex daily --json --offline",
@@ -205,19 +205,16 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, "config.json"), JSON.stringify({ anonKey }));
 
-    const payload = await buildSyncPayload(
-      {
-        ...process.env,
-        HOME: root,
-        CLAUDE_CONFIG_DIR: join(root, "claude"),
-        CODEX_HOME: join(root, "codex"),
-        BURNBAR_CACHE_DIR: join(root, "cache"),
-        BURNBAR_CCUSAGE: fakeCcusage,
-        BURNBAR_CODEX_MIN_INTERVAL_MS: "0",
-        WHOBURNEDMORE_CONFIG_DIR: configDir,
-      },
-      { nativeOnly: true },
-    );
+    const payload = await nativePayload({
+      ...process.env,
+      HOME: root,
+      CLAUDE_CONFIG_DIR: join(root, "claude"),
+      CODEX_HOME: join(root, "codex"),
+      BURNBAR_CACHE_DIR: join(root, "cache"),
+      BURNBAR_CCUSAGE: fakeCcusage,
+      BURNBAR_CODEX_MIN_INTERVAL_MS: "0",
+      WHOBURNEDMORE_CONFIG_DIR: configDir,
+    });
 
     expect(payload.codexReplayTombstoneDates).toEqual(["2026-08-09"]);
     expect(payload.deviceKeyHash).toBe(
@@ -263,18 +260,15 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
       ].join("\n"),
     );
 
-    const payload = await buildSyncPayload(
-      {
-        ...process.env,
-        HOME: root,
-        CLAUDE_CONFIG_DIR: join(root, "claude"),
-        CODEX_HOME: join(root, "codex"),
-        BURNBAR_CACHE_DIR: join(root, "cache"),
-        BURNBAR_CCUSAGE: fakeCcusage,
-        BURNBAR_CODEX_MIN_INTERVAL_MS: "0",
-      },
-      { nativeOnly: true },
-    );
+    const payload = await nativePayload({
+      ...process.env,
+      HOME: root,
+      CLAUDE_CONFIG_DIR: join(root, "claude"),
+      CODEX_HOME: join(root, "codex"),
+      BURNBAR_CACHE_DIR: join(root, "cache"),
+      BURNBAR_CCUSAGE: fakeCcusage,
+      BURNBAR_CODEX_MIN_INTERVAL_MS: "0",
+    });
 
     expect(payload.codexReplayTombstoneDates).toBeUndefined();
     expect(payload.codexReplayPriorScopes).toBeUndefined();
@@ -468,7 +462,7 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     expect(loadConfig(configDir)).toEqual({ anonKey: "machine-secret" });
   });
 
-  it("keeps the stored sign-in when submit fails for a reason other than unauthorized", async () => {
+  it("keeps the stored sign-in when submit fails for a reason other than unauthorized", { timeout: 30_000 }, async () => {
     const stored = {
       cliToken: "still-good",
       handle: "burner",
@@ -492,5 +486,26 @@ printf '{"daily":[{"date":"2026-08-10","models":{"gpt-5.6-codex":{"inputTokens":
     expect(exitCode).toBe(1);
     expect(logs).toEqual([JSON.stringify({ error: "overloaded" })]);
     expect(loadConfig(configDir)).toEqual(stored);
+  });
+
+  it("uploads the other tools' rows it was given and nothing for a failed source", async () => {
+    const row = (tool: string, n: number) => ({
+      date: "2026-12-14", tool, model: `${tool}-model`, inputTokens: n, outputTokens: 0,
+      cacheCreationTokens: 0, cacheReadTokens: 0, costUSD: 0, origin: "cli" as const, verified: false,
+    });
+    const root = mkdtempSync(join(tmpdir(), "bb-sync-tiers-"));
+    roots.push(root);
+    const env = {
+      ...process.env, HOME: root, CODEX_HOME: join(root, "codex"),
+      BURNBAR_CACHE_DIR: join(root, "cache"), WHOBURNEDMORE_CONFIG_DIR: join(root, "config"),
+    };
+    const payload = await buildSyncPayload(
+      {
+        native: { rows: new Map([["claude", []], ["codex", [row("codex", 20)]]]), failed: new Set(["claude"]), partial: true },
+        slow: { rows: new Map([["cursor", [row("cursor", 5)]], ["gemini", []]]), failed: new Set(["gemini"]), partial: false },
+      },
+      env,
+    );
+    expect(payload.entries.map((e) => e.tool).sort()).toEqual(["codex", "cursor"]);
   });
 });

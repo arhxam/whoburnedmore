@@ -1,13 +1,23 @@
 import SwiftUI
 
-/// Brand glyphs for each provider, drawn with Canvas so they render crisply at
-/// any size (mirrors the approved web-mock marks). Used in the ring row and the
-/// per-provider detail rows so the Limits section never reads as single-vendor.
+/// A tool's name as people know it.
+func toolName(_ id: String) -> String {
+    let names = [
+        "grok": "Grok Build", "grokbot": "Grok Bot", "opencode": "opencode", "dsh": "DeepSeek Harness",
+        "openclaw": "OpenClaw", "autoclaw": "AutoClaw", "codebuff": "Codebuff", "zcode": "ZCode", "pi": "pi",
+        "commandcode": "Command Code", "codebuddy": "CodeBuddy", "workbuddy": "WorkBuddy", "mimo": "MiMo Code",
+        "opencodereview": "Open Code Review", "bb": "bb", "omp": "omp", "fx": "fx", "roo": "Roo Code",
+    ]
+    return names[id] ?? id.prefix(1).uppercased() + id.dropFirst()
+}
+
+/// A tool's mark, drawn with Canvas so it stays crisp at any size. Tools
+/// without a mark of their own get a dot.
 struct ProviderMark: View {
     let id: String
     var size: CGFloat = 13
 
-    static let color: [String: Color] = [
+    private static let color: [String: Color] = [
         "claude": Color(red: 0.85, green: 0.47, blue: 0.34),
         "codex": Color(white: 0.86),
         "cursor": Color(white: 0.83),
@@ -15,7 +25,7 @@ struct ProviderMark: View {
         "gemini": Color(red: 0.56, green: 0.61, blue: 1.0),
     ]
 
-    var tint: Color { Self.color[id] ?? Color(white: 0.8) }
+    private var tint: Color { Self.color[id] ?? Color(white: 0.8) }
 
     var body: some View {
         Canvas { ctx, sz in
@@ -43,8 +53,17 @@ struct ProviderMark: View {
                 }
                 p.closeSubpath()
                 ctx.fill(p, with: .color(tint))
-            case "codex", "cursor":
-                // Hex/cube outline + inner spokes.
+            case "codex":
+                // Three crossed loops.
+                for i in 0..<3 {
+                    let loop = Path(roundedRect: CGRect(x: -r * 0.42, y: -r * 0.94, width: r * 0.84, height: r * 1.88),
+                                    cornerRadius: r * 0.42)
+                        .applying(CGAffineTransform(rotationAngle: Double(i) * .pi / 3))
+                        .applying(CGAffineTransform(translationX: c.x, y: c.y))
+                    ctx.stroke(loop, with: .color(tint), lineWidth: r * 0.14)
+                }
+            case "cursor":
+                // Cube outline and its inner edges.
                 var hex = Path()
                 for i in 0..<6 {
                     let a = Double(i) * .pi / 3 - .pi / 2
@@ -70,28 +89,5 @@ struct ProviderMark: View {
             }
         }
         .frame(width: size, height: size)
-    }
-}
-
-/// Provider mark inside a rounded tile (used beside labels).
-struct ProviderChip: View {
-    let id: String
-    var body: some View {
-        ProviderMark(id: id, size: 13)
-            .frame(width: 20, height: 20)
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.white.opacity(0.07)))
-    }
-}
-
-/// The BurnBar flame — the SAME glyph as the menu-bar icon (SF Symbol flame),
-/// used everywhere instead of the 🔥 emoji.
-struct BurnFlame: View {
-    var size: CGFloat = 13
-    var color: Color = .orange
-    var body: some View {
-        Image(systemName: "flame.fill")
-            .font(.system(size: size))
-            .foregroundStyle(color)
     }
 }

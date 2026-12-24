@@ -281,7 +281,7 @@ function clearExpiredWindow(window: WindowLimit | null, now: number): WindowLimi
   if (window?.resetsAt === null || window?.resetsAt === undefined) return window;
   const reset = Date.parse(window.resetsAt);
   if (!Number.isFinite(reset) || reset > now) return window;
-  return { ...window, usedPercent: 0, resetsAt: null, forecastHitAt: null };
+  return { ...window, usedPercent: 0, resetsAt: null };
 }
 
 /**

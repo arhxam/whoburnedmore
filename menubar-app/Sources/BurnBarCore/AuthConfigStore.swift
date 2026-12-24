@@ -4,6 +4,14 @@ import Foundation
 public enum AuthConfigStore {
     private static let maximumExistingBytes = 1_048_576
 
+    public static func configFileURL() -> URL {
+        if let dir = ProcessInfo.processInfo.environment["WHOBURNEDMORE_CONFIG_DIR"], !dir.isEmpty {
+            return URL(fileURLWithPath: dir).appendingPathComponent("config.json")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/whoburnedmore/config.json")
+    }
+
     /// Merge credentials into the shared CLI config and replace it atomically.
     /// The secret is always staged and installed as 0600 inside a 0700 directory.
     @discardableResult

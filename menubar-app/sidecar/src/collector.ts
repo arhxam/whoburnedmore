@@ -1,54 +1,92 @@
 /**
- * BurnBar's collection orchestrator. Mirrors the CLI collectAll() but is
- * compiled-binary-safe: collectAll resolves the ccusage JS bin through
- * require.resolve, which cannot work inside a bun single-file executable, so we
- * re-orchestrate here and spawn the standalone ccusage PLATFORM BINARY instead
- * (shipped in BurnBar.app/Contents/Resources, path via BURNBAR_CCUSAGE).
+ * The Mac app's collection orchestrator. Mirrors the CLI collectAll() but
+ * is compiled-binary-safe: collectAll resolves ccusage and tokscale through
+ * require.resolve, which cannot work inside a bun single-file executable, so
+ * this spawns the standalone binaries shipped in the app's Resources folder
+ * (paths via BURNBAR_CCUSAGE and BURNBAR_TOKSCALE).
  *
- * Two tiers:
- *  - collectNative(): the fast, file-watch-driven tier — Claude Code, Cline,
- *    Roo, Continue via native readers, plus Codex via the bundled replay-aware
- *    ccusage binary (native Codex is diagnostic-only and never published).
- *  - collectSlow(): the long-tail tier on a timer — every ccusage source plus
- *    the Cursor dashboard API (network) — merged over the latest native tier.
+ * Two tiers, one shape:
+ *  - collectNativeTier(): the fast, file-watch-driven tier. Claude Code, Cline,
+ *    Roo and Continue via native readers, Codex via the replay-aware ccusage
+ *    binary (native Codex is diagnostic-only and never published).
+ *  - collectSlowTier(): every other tool the CLI knows, on a timer.
  */
-import { execFile, type ChildProcess } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { DailyUsageEntry, SessionEntry } from "../../../src/shared.js";
+import type { DailyUsageEntry } from "../../../src/shared.js";
 
+import { collectAmp } from "../../../src/amp.js";
+import { collectCapyNative } from "../../../src/capy.js";
 import {
-  mapConcurrent,
-  SOURCES,
+  ccusageChildEnv,
   ccusageClaudeEnv,
+  collectAutoclaw,
+  collectHermesHomes,
   dedupeDaily,
   mapCcusageDaily,
-  mapCcusageSessions,
+  mapConcurrent,
   resolveCcusageBin,
-  selectSourceEntries,
+  selectAmpEntries,
+  selectDevinEntries,
+  SOURCES,
+  type CcusageRead,
 } from "../../../src/collect.js";
-import { readdirSync } from "node:fs";
-
 import { collectContinue } from "../../../src/continue.js";
-import { resolveClaudeProjectDirs } from "../../../src/native/claude.js";
 import { collectCursor } from "../../../src/cursor.js";
 import {
   collectClaudeNative,
+  resolveClaudeProjectDirs,
   type NativeCollectResult,
 } from "../../../src/native/claude.js";
+import { resolveCodexSessionsDirs } from "../../../src/native/codex.js";
+import { collectDevinNative } from "../../../src/native/devin.js";
 import {
   VSCODE_AGENTS,
   collectVscodeAgent,
 } from "../../../src/native/vscode-agents.js";
 import { loadLivePricing } from "../../../src/pricing-live.js";
-import { resolveCodexSessionsDirs } from "../../../src/native/codex.js";
+import { collectTokscaleExtras, resolveTokscaleBin } from "../../../src/tokscale.js";
 import { transcriptFingerprint } from "./transcript-fingerprint.js";
 
-const activeCollectorProcesses = new Set<ChildProcess>();
+/** What one collection pass read. */
+export interface Tier {
+  /** Rows per source. A source that failed has none here. */
+  rows: Map<string, DailyUsageEntry[]>;
+  /** Sources that could not be read this time (as opposed to unused ones). */
+  failed: Set<string>;
+  /** True when the numbers are known to be incomplete. */
+  partial: boolean;
+}
+
+/**
+ * For DISPLAY only: a source that failed this time keeps the rows it had, so
+ * one slow or busy read never makes a tool drop out of the total. Uploads use
+ * the fresh tiers instead, because an old day total could overwrite a newer one.
+ */
+export function keepLastGood(previous: Tier | null, next: Tier): Tier {
+  if (!previous || next.failed.size === 0) return next;
+  const rows = new Map(next.rows);
+  for (const source of next.failed) {
+    const last = previous.rows.get(source);
+    if (last?.length) rows.set(source, last);
+  }
+  return { ...next, rows };
+}
+
+/** One row set from both tiers. Claude's native reader wins over the slow fallback. */
+export function mergeTiers(native: Tier, slow: Tier | null): DailyUsageEntry[] {
+  const merged = [...native.rows.values()].flat();
+  for (const [source, rows] of slow?.rows ?? []) {
+    if (!native.rows.get(source)?.length) merged.push(...rows);
+  }
+  return dedupeDaily(merged);
+}
+
 // The CLI's foreground throughput cap is too expensive for a resident menu-bar
-// utility. Bound ALL parser calls, including session and fast-tier work.
+// utility. Bound ALL parser children, whichever tier starts them.
 const MAX_BACKGROUND_PARSERS = 2;
 const PARSER_TIMEOUT_MS = 25_000;
 /**
@@ -59,22 +97,39 @@ const PARSER_TIMEOUT_MS = 25_000;
  */
 const CODEX_PARSER_TIMEOUT_MS = 50_000;
 let parserSlots = 0;
-let parserGeneration = 0;
 const parserWaiters: Array<() => void> = [];
+let parsers = new AbortController();
 
-/** Watch mode owns every parser it starts. Termination must not leave a CPU-
- * intensive ccusage scan reparented and running after the menu-bar app exits. */
+/** The app owns every parser it starts. Termination must not leave a CPU-
+ * intensive scan reparented and running after the menu-bar app exits. */
 export function terminateCollectorProcesses(): void {
-  parserGeneration += 1;
-  for (const child of activeCollectorProcesses) {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+  parsers.abort();
+  parsers = new AbortController();
+}
+
+/** Run `work` in one of the parser slots; null when terminated while queued. */
+async function inParserSlot<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+  const { signal } = parsers;
+  if (parserSlots >= MAX_BACKGROUND_PARSERS) {
+    await new Promise<void>((resolve) => parserWaiters.push(resolve));
+  } else {
+    parserSlots += 1;
+  }
+  try {
+    return signal.aborted ? null : await work(signal);
+  } finally {
+    const next = parserWaiters.shift();
+    if (next) next();
+    else parserSlots -= 1;
   }
 }
 
-const EMPTY_NATIVE: NativeCollectResult = { entries: [], found: false, filesScanned: 0 };
-type FastCodexResult = { result: NativeCollectResult; replayAware: boolean };
-const fastCodexCache = new Map<string, { at: number; fingerprint: string | null; value: FastCodexResult }>();
-const fastCodexInFlight = new Map<string, Promise<FastCodexResult>>();
+/** A reader that threw: no rows, and not the same as "nothing to read". */
+const bailed = (): NativeCollectResult => ({ entries: [], found: false, filesScanned: 0, timedOut: true });
+/** Codex rows, or null when the replay-aware parser is missing or failed. */
+type CodexRows = DailyUsageEntry[] | null;
+const fastCodexCache = new Map<string, { at: number; fingerprint: string | null; value: CodexRows }>();
+const fastCodexInFlight = new Map<string, Promise<CodexRows>>();
 const claudeCache = new Map<string, { at: number; fingerprint: string; value: NativeCollectResult }>();
 const pricingRefreshes = new Map<string, { at: number; pending: Promise<unknown> }>();
 
@@ -84,7 +139,7 @@ function fastCodexCacheKey(env: NodeJS.ProcessEnv, command: CcusageCommand | nul
 
 /** The replay-aware Codex parser rereads the whole session archive (GBs for a
  * heavy user, seconds of CPU on several cores). While Codex is writing, the
- * live tier reruns it at most once a minute; explicit refreshes force it. */
+ * live tier reruns it at most once a minute; an explicit refresh forces it. */
 function fastCodexMinInterval(env: NodeJS.ProcessEnv): number {
   const configured = Number(env.BURNBAR_CODEX_MIN_INTERVAL_MS ?? 60_000);
   return Number.isFinite(configured) && configured >= 0 ? configured : 60_000;
@@ -99,17 +154,6 @@ export function burnbarCacheDir(env: NodeJS.ProcessEnv = process.env): string {
   return dir;
 }
 
-export interface NativeTier {
-  /** Per-source entries, pre-merge (claude/codex kept separate for selectSourceEntries). */
-  claude: NativeCollectResult;
-  codex: NativeCollectResult;
-  /** True only when `codex` came from the replay-aware ccusage parser. */
-  codexReplayAware: boolean;
-  others: DailyUsageEntry[];
-  toolsFound: string[];
-  partial: boolean;
-}
-
 export async function collectNativeTier(
   env: NodeJS.ProcessEnv = process.env,
   options: {
@@ -119,8 +163,10 @@ export async function collectNativeTier(
      *  `true` skips the metadata fingerprint (it is known to have changed) and
      *  rereads directly. Omitted: fingerprint as before. */
     claudeChanged?: boolean;
+    /** Reread Codex even if it was read less than a minute ago. */
+    forceCodex?: boolean;
   } = {},
-): Promise<NativeTier> {
+): Promise<Tier> {
   const cacheDir = burnbarCacheDir(env);
   const pricingKey = JSON.stringify([cacheDir, env.WHOBURNEDMORE_PRICING_OFFLINE, env.WHOBURNEDMORE_PRICING_URL]);
   let pricing = pricingRefreshes.get(pricingKey);
@@ -136,34 +182,34 @@ export async function collectNativeTier(
   if (!options.firstPaint) await pricing.pending;
   const cache = (name: string) => join(cacheDir, `native-cache-${name}.json`);
 
-  const [claude, fastCodex, cont, ...vscode] = await Promise.all([
-    collectFastClaude(env, cache("claude"), !options.firstPaint, options.claudeChanged).catch(() => EMPTY_NATIVE),
-    collectFastCodex(env),
-    collectContinue({ env, cachePath: cache("continue") }).catch(() => EMPTY_NATIVE),
+  const [claude, codex, cont, ...vscode] = await Promise.all([
+    collectFastClaude(env, cache("claude"), !options.firstPaint, options.claudeChanged).catch(bailed),
+    collectFastCodex(env, options.forceCodex),
+    collectContinue({ env, cachePath: cache("continue") }).catch(bailed),
     ...VSCODE_AGENTS.map((a) =>
-      collectVscodeAgent({ tool: a.tool, extIds: a.extIds, env, cachePath: cache(`vscode-${a.tool}`) }).catch(
-        () => EMPTY_NATIVE,
-      ),
+      collectVscodeAgent({ tool: a.tool, extIds: a.extIds, env, cachePath: cache(`vscode-${a.tool}`) }).catch(bailed),
     ),
   ]);
-  const { result: codex, replayAware: codexReplayAware } = fastCodex;
 
-  const toolsFound: string[] = [];
-  if (claude.found) toolsFound.push("claude");
-  if (codex.found) toolsFound.push("codex");
-  if (cont.found) toolsFound.push("continue");
-  vscode.forEach((r, i) => {
-    if (r.found) toolsFound.push(VSCODE_AGENTS[i].tool);
-  });
-
-  return {
-    claude,
-    codex,
-    codexReplayAware,
-    others: [...cont.entries, ...vscode.flatMap((r) => r.entries)],
-    toolsFound,
-    partial: !codexReplayAware || [claude, codex, cont, ...vscode].some((r) => r.timedOut || r.permissionDenied),
+  const reads: Array<[string, NativeCollectResult]> = [
+    ["claude", claude],
+    ["continue", cont],
+    ...vscode.map((read, i): [string, NativeCollectResult] => [VSCODE_AGENTS[i].tool, read]),
+  ];
+  const tier: Tier = {
+    rows: new Map(reads.map(([source, read]) => [source, read.entries])),
+    failed: new Set(reads.filter(([, read]) => couldNotRead(read)).map(([source]) => source)),
+    partial: codex === null || reads.some(([, read]) => read.timedOut || read.permissionDenied),
   };
+  tier.rows.set("codex", codex ?? []);
+  if (codex === null) tier.failed.add("codex");
+  return tier;
+}
+
+/** A reader that bailed returns no rows. One that skipped a few unreadable
+ * files is flagged the same way but still has every other row, so it counts. */
+function couldNotRead(read: Pick<NativeCollectResult, "timedOut" | "entries">): boolean {
+  return read.timedOut === true && read.entries.length === 0;
 }
 
 async function collectFastClaude(
@@ -206,17 +252,6 @@ async function collectFastClaude(
   return value;
 }
 
-export interface SlowTier {
-  /** ccusage entries per source (claude/codex included as fallback candidates). */
-  bySource: Map<string, DailyUsageEntry[]>;
-  /** Sources whose parser completed successfully, including valid empty results. */
-  succeededSources: Set<string>;
-  cursor: DailyUsageEntry[];
-  /** ccusage `session` rollup (aggregate per-conversation totals). */
-  sessions: SessionEntry[];
-  toolsFound: string[];
-}
-
 interface CcusageCommand {
   cmd: string;
   prefixArgs: string[];
@@ -234,50 +269,35 @@ export function resolveCcusageStandalone(
   }
 }
 
-async function runCcusageBinary(
-  command: CcusageCommand,
-  args: string[],
-  env?: NodeJS.ProcessEnv,
-  timeoutMs: number = PARSER_TIMEOUT_MS,
-): Promise<unknown | null> {
-  const generation = parserGeneration;
-  if (parserSlots >= MAX_BACKGROUND_PARSERS) {
-    await new Promise<void>((resolve) => parserWaiters.push(resolve));
-  } else {
-    parserSlots += 1;
-  }
-  try {
-    if (generation !== parserGeneration) return null;
-    return await new Promise((resolve) => {
-      const child = execFile(
-        command.cmd,
-        [...command.prefixArgs, ...args],
-        {
-          encoding: "utf8",
-          maxBuffer: 32 * 1024 * 1024,
-          timeout: timeoutMs,
-          ...(env ? { env: { ...process.env, ...env } } : {}),
-        },
-        (error, stdout) => {
-          activeCollectorProcesses.delete(child);
-          if (error) {
-            resolve(null);
-            return;
-          }
-          try {
-            resolve(stdout ? JSON.parse(stdout) : null);
-          } catch {
-            resolve(null);
-          }
-        },
-      );
-      activeCollectorProcesses.add(child);
-    });
-  } finally {
-    const next = parserWaiters.shift();
-    if (next) next();
-    else parserSlots -= 1;
-  }
+function ccusageReader(command: CcusageCommand, baseEnv: NodeJS.ProcessEnv): CcusageRead {
+  return (args, opts = {}) =>
+    inParserSlot(
+      (signal) =>
+        new Promise((resolve) => {
+          execFile(
+            command.cmd,
+            [...command.prefixArgs, ...args],
+            {
+              encoding: "utf8",
+              maxBuffer: opts.maxBuffer ?? 32 * 1024 * 1024,
+              timeout: Math.min(opts.timeoutMs ?? PARSER_TIMEOUT_MS, CODEX_PARSER_TIMEOUT_MS),
+              env: ccusageChildEnv({ ...process.env, ...(opts.env ?? baseEnv) }),
+              signal,
+            },
+            (error, stdout) => {
+              if (error) {
+                resolve(null);
+                return;
+              }
+              try {
+                resolve(stdout ? JSON.parse(stdout) : null);
+              } catch {
+                resolve(null);
+              }
+            },
+          );
+        }),
+    );
 }
 
 /**
@@ -291,7 +311,7 @@ async function runCcusageBinary(
 async function collectFastCodex(
   env: NodeJS.ProcessEnv,
   force = false,
-): Promise<FastCodexResult> {
+): Promise<CodexRows> {
   const command = resolveCcusageStandalone(env);
   const cacheKey = fastCodexCacheKey(env, command);
   const inFlight = fastCodexInFlight.get(cacheKey);
@@ -311,154 +331,101 @@ async function collectFreshCodex(
   env: NodeJS.ProcessEnv,
   command: CcusageCommand | null,
   cacheKey: string,
-): Promise<FastCodexResult> {
+): Promise<CodexRows> {
   const fingerprint = await transcriptFingerprint(resolveCodexSessionsDirs(env));
   const cached = fastCodexCache.get(cacheKey);
-  if (fingerprint !== null && cached?.value.replayAware && cached.fingerprint === fingerprint) {
+  if (fingerprint !== null && cached?.value && cached.fingerprint === fingerprint) {
     cached.at = Date.now();
     return cached.value;
   }
-  let value: FastCodexResult = { result: EMPTY_NATIVE, replayAware: false };
-  if (command) {
-    const json = await runCcusageBinary(
-      command,
-      ["codex", "daily", "--json", "--offline"],
-      env,
-      CODEX_PARSER_TIMEOUT_MS,
-    );
-    if (json !== null) {
-      const entries = mapCcusageDaily("codex", json);
-      value = {
-        result: { entries, found: entries.length > 0, filesScanned: 0 },
-        replayAware: true,
-      };
-    }
-  }
+  const json = command
+    ? await ccusageReader(command, env)(["codex", "daily", "--json", "--offline"], {
+        timeoutMs: CODEX_PARSER_TIMEOUT_MS,
+      })
+    : null;
+  const value = json === null ? null : mapCcusageDaily("codex", json);
   fastCodexCache.set(cacheKey, { at: Date.now(), fingerprint, value });
   return value;
 }
 
-export async function collectSlowTier(
-  env: NodeJS.ProcessEnv = process.env,
-  options: { offline?: boolean } = {},
-): Promise<SlowTier> {
-  const command = resolveCcusageStandalone(env);
-  const bySource = new Map<string, DailyUsageEntry[]>();
-  const succeededSources = new Set<string>();
-  let toolsFound: string[] = [];
-  let sessions: SessionEntry[] = [];
-
-  const cursorTask = collectCursor({ offline: options.offline }).catch(() => ({
-    entries: [],
-    blocks: [],
-    found: false,
-  }));
-
-  if (command) {
-    // The native first paint also awaits Codex. Start its shared read before
-    // long-tail/session parsers occupy both slots, so a large Claude archive
-    // cannot hold the fast snapshot behind two 25-second slow-tier timeouts.
-    const codex = await collectFastCodex(env, true);
-    bySource.set("codex", codex.result.entries);
-    if (codex.replayAware) succeededSources.add("codex");
-    if (codex.result.found) toolsFound.push("codex");
-    const [results, sessionsJson] = await Promise.all([
-      mapConcurrent(
-        SOURCES.filter((source) => source !== "codex"),
-        MAX_BACKGROUND_PARSERS,
-        async (source) => {
-          const sourceEnv = source === "claude" ? ccusageClaudeEnv(env) : env;
-          const json = await runCcusageBinary(
-            command,
-            [source, "daily", "--json", "--offline"],
-            sourceEnv,
-          );
-          return {
-            source,
-            mapped: json ? mapCcusageDaily(source, json) : [],
-            succeeded: json !== null,
-          };
-        },
-      ),
-      runCcusageBinary(
-        command,
-        ["session", "--json", "--offline"],
-        ccusageClaudeEnv(env),
-      ),
-    ]);
-    for (const { source, mapped, succeeded } of results) {
-      bySource.set(source, mapped);
-      if (succeeded) succeededSources.add(source);
-      if (mapped.length > 0) toolsFound.push(source);
-    }
-    sessions = sessionsJson ? mapCcusageSessions(sessionsJson) : [];
+function resolveTokscaleStandalone(
+  env: NodeJS.ProcessEnv,
+): { cmd: string; prefixArgs: string[] } | null {
+  if (env.BURNBAR_TOKSCALE !== undefined) {
+    return env.BURNBAR_TOKSCALE ? { cmd: env.BURNBAR_TOKSCALE, prefixArgs: [] } : null;
   }
-
-  const cursor = await cursorTask;
-  // Cursor's events also carry Grok Bot (tool "grokbot", split by model id).
-  if (cursor.found) for (const tool of new Set(cursor.entries.map((e) => e.tool))) toolsFound.push(tool);
-  toolsFound = [...new Set(toolsFound)];
-  return { bySource, succeededSources, cursor: cursor.entries, sessions, toolsFound };
+  return resolveTokscaleBin();
 }
 
-/** Merge tiers: native wins for Claude; the freshest replay-aware read wins for Codex. */
-export function mergeTiers(
-  native: NativeTier,
-  slow: SlowTier | null,
-  options: { preferSlowCodex?: boolean } = {},
-): DailyUsageEntry[] {
-  const nativePick = { claude: native.claude, codex: native.codex };
-  const merged: DailyUsageEntry[] = [...native.others];
-  const sources = new Set<string>([...(slow?.bySource.keys() ?? []), "claude", "codex"]);
-  for (const source of sources) {
-    // An explicit slow collection is newer than the throttled fast cache. Its
-    // successful empty result is authoritative too: retaining old rows after
-    // the parser says the scope is empty would visibly resurrect an overcount.
-    if (
-      source === "codex" &&
-      options.preferSlowCodex &&
-      slow?.succeededSources.has("codex")
-    ) {
-      merged.push(...(slow.bySource.get("codex") ?? []));
-      continue;
-    }
-    if (source === "codex" && native.codexReplayAware) {
-      merged.push(...native.codex.entries);
-      continue;
-    }
-    merged.push(...selectSourceEntries(source, slow?.bySource.get(source) ?? [], nativePick));
-  }
-  merged.push(...(slow?.cursor ?? []));
-  return dedupeDaily(merged);
-}
+/** Read by the native tier; everything else in SOURCES is read here. */
+const NATIVE_SOURCES = new Set<string>(["claude", "codex"]);
 
 /**
- * Map Claude transcript uuid -> human project name. ccusage's session ids are
- * bare transcript uuids; the PROJECT lives in the transcript's parent dir name
- * (~/.claude/projects/<cwd-slug>/<uuid>.jsonl, slug = cwd with "/" -> "-").
- * Directory listing only — no file reads, safe to run per snapshot.
+ * Every tool the native tier doesn't cover: the other ccusage sources, Hermes
+ * profiles, AutoClaw, Amp, Cursor and Grok Bot (dashboard API), Capy (usage
+ * API), Devin, and the tools only tokscale reads (Zed, Kiro, Crush, …). Same
+ * readers and same precedence rules as the CLI's collectAll().
  */
-export function claudeSessionNames(env: NodeJS.ProcessEnv = process.env): Map<string, string> {
-  const names = new Map<string, string>();
-  for (const root of resolveClaudeProjectDirs(env)) {
-    let projects: string[];
-    try {
-      projects = readdirSync(root);
-    } catch {
-      continue;
-    }
-    for (const project of projects) {
-      const label = project.split("-").filter(Boolean).slice(-2).join("/") || project;
-      let files: string[];
-      try {
-        files = readdirSync(join(root, project));
-      } catch {
-        continue;
-      }
-      for (const f of files) {
-        if (f.endsWith(".jsonl")) names.set(f.slice(0, -6), label);
-      }
-    }
-  }
-  return names;
+export async function collectSlowTier(
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    /** Skip readers that use the network. */
+    offline?: boolean;
+    /** Also read Claude through ccusage, because its native reader found nothing. */
+    claudeFallback?: boolean;
+  } = {},
+): Promise<Tier> {
+  const { offline } = options;
+  const cacheDir = burnbarCacheDir(env);
+  const home = env.HOME ?? homedir();
+  const command = resolveCcusageStandalone(env);
+  const read = command ? ccusageReader(command, env) : null;
+  const tokscale = resolveTokscaleStandalone(env);
+  const tier: Tier = { rows: new Map(), failed: new Set(), partial: false };
+  const store = (source: string, rows: DailyUsageEntry[] | null) => {
+    tier.rows.set(source, rows ?? []);
+    if (rows === null) tier.failed.add(source);
+  };
+
+  const readSource = async (source: string): Promise<DailyUsageEntry[] | null> => {
+    if (!read) return null;
+    if (source === "hermes") return collectHermesHomes(read, env, home);
+    if (source === "autoclaw") return collectAutoclaw(read, env, home);
+    const json = await read([source, "daily", "--json", "--offline"], {
+      env: source === "claude" ? ccusageClaudeEnv(env) : env,
+    });
+    return json === null ? null : mapCcusageDaily(source, json);
+  };
+
+  const [, amp, cursor, capy, devin, extras] = await Promise.all([
+    mapConcurrent(
+      SOURCES.filter((s) => !NATIVE_SOURCES.has(s) || (s === "claude" && options.claudeFallback)),
+      MAX_BACKGROUND_PARSERS,
+      async (source) => store(source, await readSource(source).catch(() => null)),
+    ),
+    // Amp allows 60 lookups an hour. This runs every 5 minutes next to the CLI's
+    // own sync, so 2 per run (24 an hour) leaves room for both and the user.
+    collectAmp({
+      offline, env, cachePath: join(cacheDir, "amp-usage-cache.json"), maxRequestsPerRun: 2,
+    }).catch(() => null),
+    collectCursor({ offline }).catch(() => null),
+    collectCapyNative({ offline, env, home }).catch(() => null),
+    collectDevinNative({ env, cachePath: join(cacheDir, "native-cache-devin.json") }).catch(bailed),
+    tokscale
+      ? inParserSlot((signal) => collectTokscaleExtras({ bin: tokscale, env, signal })).catch(() => null)
+      : null,
+  ]);
+
+  // Current Amp keeps its threads on Amp's servers; `ccusage amp` only reads
+  // the legacy local files, so exactly one of the two is used.
+  if (amp?.found) store("amp", selectAmpEntries(amp, tier.rows.get("amp") ?? []));
+  // Cursor's events also carry Grok Bot (tool "grokbot", split by model id).
+  // The reader reports "signed out" and "request failed" alike.
+  store("cursor", cursor?.found ? cursor.entries : null);
+  store("capy", capy && !capy.timedOut ? capy.entries : null);
+  // Devin has two local stores that can hold the same session: use only one.
+  const picked = selectDevinEntries(devin, extras?.entries ?? []);
+  store("devin", couldNotRead(devin) ? null : picked.native);
+  store("tokscale", extras?.ran ? picked.tokscale : null);
+  return tier;
 }

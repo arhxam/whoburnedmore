@@ -1024,21 +1024,29 @@ export function mergeHermesReads(
   return out;
 }
 
+/** One ccusage JSON report, or null when the read failed. */
+export type CcusageRead = (
+  args: string[],
+  opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number; maxBuffer?: number },
+) => Promise<unknown | null>;
+
 /**
  * Read every Hermes home (default + named profiles). With a single home this
  * is the plain `ccusage hermes daily` probe; with profiles, each home's
  * session ids are read too so copied databases are never double counted.
+ * Null when a read failed (as opposed to no usage).
  */
-async function collectHermesHomes(
-  cmd: string,
-  prefixArgs: string[],
-): Promise<DailyUsageEntry[]> {
-  const report = (kind: string) => [...prefixArgs, "hermes", kind, "--json", "--offline"];
-  const homes = hermesHomes();
-  const envFor = (dir: string) => ({ ...process.env, HERMES_HOME: dir });
+export async function collectHermesHomes(
+  read: CcusageRead,
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): Promise<DailyUsageEntry[] | null> {
+  const report = (kind: string) => ["hermes", kind, "--json", "--offline"];
+  const homes = hermesHomes(env, home);
+  const envFor = (dir: string) => ({ ...env, HERMES_HOME: dir });
   if (homes.length === 1) {
-    const json = await runCcusage(cmd, report("daily"), envFor(homes[0]!));
-    return json ? mapCcusageDaily("hermes", json) : [];
+    const json = await read(report("daily"), { env: envFor(homes[0]!) });
+    return json ? mapCcusageDaily("hermes", json) : null;
   }
   const reads: HermesHomeRead[] = [];
   const realDbs = new Set<string>();
@@ -1051,21 +1059,19 @@ async function collectHermesHomes(
     }
     if (realDbs.has(realDb)) continue;
     realDbs.add(realDb);
-    const daily = await runCcusage(cmd, report("daily"), envFor(dir));
+    const daily = await read(report("daily"), { env: envFor(dir) });
     if (!daily) {
       reads.push(null);
       continue;
     }
-    const sessions = await runCcusage(
-      cmd,
-      report("session"),
-      envFor(dir),
-      CCUSAGE_AGGREGATE_TIMEOUT_MS,
-      HERMES_SESSION_MAX_BUFFER_BYTES,
-    );
+    const sessions = await read(report("session"), {
+      env: envFor(dir),
+      timeoutMs: CCUSAGE_AGGREGATE_TIMEOUT_MS,
+      maxBuffer: HERMES_SESSION_MAX_BUFFER_BYTES,
+    });
     reads.push({ daily, sessions });
   }
-  return mergeHermesReads(reads) ?? [];
+  return mergeHermesReads(reads);
 }
 
 /**
@@ -1104,16 +1110,21 @@ export function autoclawHome(
   return dir;
 }
 
-/** AutoClaw's usage, via `ccusage openclaw` pointed at AutoClaw's home and tagged `autoclaw`. */
-async function collectAutoclaw(cmd: string, prefixArgs: string[]): Promise<DailyUsageEntry[]> {
-  const dir = autoclawHome();
+/**
+ * AutoClaw's usage, via `ccusage openclaw` pointed at AutoClaw's home and tagged
+ * `autoclaw`. Empty when AutoClaw isn't installed; null when the read failed.
+ */
+export async function collectAutoclaw(
+  read: CcusageRead,
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): Promise<DailyUsageEntry[] | null> {
+  const dir = autoclawHome(env, home);
   if (!dir) return [];
-  const json = await runCcusage(
-    cmd,
-    [...prefixArgs, "openclaw", "daily", "--json", "--offline"],
-    { ...process.env, OPENCLAW_DIR: dir },
-  );
-  return json ? mapCcusageDaily("autoclaw", json) : [];
+  const json = await read(["openclaw", "daily", "--json", "--offline"], {
+    env: { ...env, OPENCLAW_DIR: dir },
+  });
+  return json ? mapCcusageDaily("autoclaw", json) : null;
 }
 
 /**
@@ -1215,6 +1226,8 @@ export async function collectAll(
   ).catch(() => {});
 
   const { cmd, prefixArgs } = resolveCcusageBin();
+  const read: CcusageRead = (args, o) =>
+    runCcusage(cmd, [...prefixArgs, ...args], o?.env, o?.timeoutMs, o?.maxBuffer);
   let done = 0;
   // Each task bumps the bar as it finishes. Because everything runs at once,
   // stages complete out of order — the bar tracks the count, not the sequence.
@@ -1263,14 +1276,14 @@ export async function collectAll(
       }
       const args = [...prefixArgs, source, "daily", "--json", "--offline"];
       if (source === "autoclaw") {
-        const mapped = await collectAutoclaw(cmd, prefixArgs);
+        const mapped = (await collectAutoclaw(read)) ?? [];
         tick();
         return { source, mapped };
       }
       if (source === "hermes") {
         // One ccusage pass per Hermes profile; distinct stores, so rows that
         // share (date, model) are summed by dedupeDaily.
-        const mapped = await collectHermesHomes(cmd, prefixArgs);
+        const mapped = (await collectHermesHomes(read)) ?? [];
         tick();
         return { source, mapped };
       }

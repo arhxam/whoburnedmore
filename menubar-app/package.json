@@ -1,6 +1,6 @@
 {
   "name": "@whoburnedmore/burnbar",
-  "version": "0.8.11",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "whoburnedmore — native macOS menu bar app for live AI token burn + usage limits. Swift shell + bun-compiled sidecar.",
@@ -16,6 +16,8 @@
   "devDependencies": {
     "@ccusage/ccusage-darwin-arm64": "20.1.2",
     "@ccusage/ccusage-darwin-x64": "20.1.2",
+    "@tokscale/cli-darwin-arm64": "4.23.0",
+    "@tokscale/cli-darwin-x64": "4.23.0",
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"

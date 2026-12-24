@@ -24,43 +24,37 @@ function entry(partial: Partial<DailyUsageEntry>): DailyUsageEntry {
 describe("summarize", () => {
   const now = new Date("2026-08-02T15:00:00Z");
 
-  it("buckets today / week / 14d windows and zero-fills the sparkline", () => {
+  it("buckets today and the 14-day window and zero-fills the sparkline", () => {
     const today = utcDay(now);
     const entries = [
       entry({ date: today, inputTokens: 100, outputTokens: 50, costUSD: 1.5 }),
       entry({ date: lastDays(3, now)[0], cacheReadTokens: 1000, costUSD: 2 }), // 2 days ago
       entry({ date: lastDays(14, now)[0], inputTokens: 7, costUSD: 0.1 }), // 13 days ago
     ];
-    const s = summarize(entries, ["claude"], false, now);
+    const s = summarize(entries, false, now);
     expect(s.today.totalTokens).toBe(150);
     expect(s.today.costUSD).toBe(1.5);
-    expect(s.week.totalTokens).toBe(1150); // today + 2-days-ago, not 13-days-ago
     expect(s.days).toHaveLength(14);
     expect(s.days[13].date).toBe(today);
     expect(s.days[13].tokens).toBe(150);
     expect(s.days.filter((d) => d.tokens === 0)).toHaveLength(11);
   });
 
-  it("ranks tools and models by tokens, capping models at 5", () => {
+  it("ranks every tool used today by tokens", () => {
     const today = utcDay(now);
     const entries = [
       entry({ date: today, tool: "codex", model: "gpt-5", inputTokens: 900 }),
       entry({ date: today, tool: "claude", model: "claude-fable-5", inputTokens: 100 }),
-      ...Array.from({ length: 7 }, (_, i) =>
-        entry({ date: today, tool: "claude", model: `m${i}`, inputTokens: 10 + i }),
-      ),
+      entry({ date: today, tool: "zed", model: "glm-5", inputTokens: 50 }),
     ];
-    const s = summarize(entries, ["claude", "codex"], false, now);
-    expect(s.byToolToday[0].tool).toBe("codex");
-    expect(s.byToolToday[1].tool).toBe("claude");
-    expect(s.topModelsToday).toHaveLength(5);
-    expect(s.topModelsToday[0].model).toBe("gpt-5");
+    const s = summarize(entries, false, now);
+    expect(s.byToolToday.map((t) => t.tool)).toEqual(["codex", "claude", "zed"]);
+    expect(s.byToolToday.reduce((sum, t) => sum + t.tokens, 0)).toBe(s.today.totalTokens);
   });
 
   it("handles empty entries without NaN", () => {
-    const s = summarize([], [], true, now);
+    const s = summarize([], true, now);
     expect(s.today.totalTokens).toBe(0);
-    expect(s.week.costUSD).toBe(0);
     expect(s.days).toHaveLength(14);
     expect(s.partial).toBe(true);
   });
@@ -82,10 +76,8 @@ describe("summarize", () => {
         inputTokens: i + 1,
       }),
     );
-    const summary = summarize(entries, entries.map((row) => row.tool), false, now);
+    const summary = summarize(entries, false, now);
     expect(summary.byToolToday.length).toBeLessThanOrEqual(32);
-    expect(summary.byTool14d.length).toBeLessThanOrEqual(32);
-    expect(summary.toolsFound.length).toBeLessThanOrEqual(32);
     expect(JSON.stringify(summary)).not.toContain("private prompt");
     expect(JSON.stringify(summary)).not.toContain("customer code");
   });

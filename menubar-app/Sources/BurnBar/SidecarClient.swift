@@ -16,24 +16,24 @@ final class SidecarClient {
     private var pendingSyncs: [String: CheckedContinuation<SyncOutcome?, Never>] = [:]
     var onEvent: ((SidecarEvent) -> Void)?
 
-    struct SyncOutcome: Equatable {
+    struct SyncOutcome {
         let code: Int
-        let output: String
+        /// The `error` field of the result, e.g. "unauthorized".
+        let error: String?
+
+        init(code: Int, output: String) {
+            struct Failure: Decodable { let error: String? }
+            self.code = code
+            error = (try? JSONDecoder().decode(Failure.self, from: Data(output.utf8)))?.error
+        }
     }
 
-    /// Sidecar binary: env override (dev) → app Resources.
-    static func sidecarURL() -> URL? {
-        if let override = ProcessInfo.processInfo.environment["BURNBAR_SIDECAR"], !override.isEmpty {
-            return URL(fileURLWithPath: override)
-        }
-        return Bundle.main.resourceURL?.appendingPathComponent("burnbar-sidecar")
-    }
-
-    static func ccusageURL() -> URL? {
-        if let override = ProcessInfo.processInfo.environment["BURNBAR_CCUSAGE"], !override.isEmpty {
-            return URL(fileURLWithPath: override)
-        }
-        return Bundle.main.resourceURL?.appendingPathComponent("ccusage")
+    /// A bundled helper, or the binary a developer points `override` at.
+    private static func helper(_ name: String, override: String) -> URL? {
+        if let path = ProcessInfo.processInfo.environment[override], !path.isEmpty { return URL(fileURLWithPath: path) }
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent(name),
+              FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+        return url
     }
 
     func start() {
@@ -55,13 +55,12 @@ final class SidecarClient {
         failPendingSyncs()
     }
 
-    /// Ask the resident watch sidecar to sync with its warm caches. Returns nil
-    /// when it is not running or exits first, so the caller can fall back to a
-    /// one-shot `sync` process.
-    func requestSync(nativeOnly: Bool, timeout: Duration = .seconds(150)) async -> SyncOutcome? {
+    /// Ask the sidecar to upload. `full` rereads every tool first; otherwise it
+    /// sends what it read moments ago. nil when it isn't running or exits first.
+    func requestSync(full: Bool, timeout: Duration = .seconds(150)) async -> SyncOutcome? {
         guard process != nil, let stdin = stdinPipe else { return nil }
         let id = UUID().uuidString
-        let command: [String: Any] = ["cmd": "sync", "id": id, "nativeOnly": nativeOnly]
+        let command: [String: Any] = ["cmd": "sync", "id": id, "full": full]
         guard let data = try? JSONSerialization.data(withJSONObject: command) else { return nil }
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: timeout)
@@ -103,7 +102,7 @@ final class SidecarClient {
 
     private func launch() {
         guard !stopped, process == nil else { return }
-        guard let bin = Self.sidecarURL(), FileManager.default.isExecutableFile(atPath: bin.path) else {
+        guard let bin = Self.helper("burnbar-sidecar", override: "BURNBAR_SIDECAR") else {
             log.error("sidecar binary missing")
             scheduleRestart()
             return
@@ -112,8 +111,8 @@ final class SidecarClient {
         p.executableURL = bin
         p.arguments = ["watch"]
         var env = ProcessInfo.processInfo.environment
-        if let ccusage = Self.ccusageURL(), FileManager.default.isExecutableFile(atPath: ccusage.path) {
-            env["BURNBAR_CCUSAGE"] = ccusage.path
+        for (name, key) in [("ccusage", "BURNBAR_CCUSAGE"), ("tokscale", "BURNBAR_TOKSCALE")] {
+            if let url = Self.helper(name, override: key) { env[key] = url.path }
         }
         p.environment = env
 

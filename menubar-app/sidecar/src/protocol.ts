@@ -1,11 +1,11 @@
 /**
- * BurnBar sidecar ⇄ Swift shell protocol: newline-delimited JSON on stdout.
+ * Sidecar ⇄ Swift shell protocol: newline-delimited JSON on stdout.
  * Every line is one event object with a `type` discriminant. The Swift side
  * must tolerate unknown event types and unknown fields (forward compat).
  */
 
 export interface DayPoint {
-  /** Local calendar day, YYYY-MM-DD (same bucketing as the whoburnedmore CLI). */
+  /** UTC day, YYYY-MM-DD (the leaderboard's day). */
   date: string;
   tokens: number;
   costUSD: number;
@@ -17,31 +17,12 @@ export interface ToolBreakdown {
   costUSD: number;
 }
 
-export interface ModelBreakdown {
-  model: string;
-  tokens: number;
-}
-
-/** One of today's most active sessions/conversations (aggregate only, no content). */
-export interface SessionSummary {
-  name: string;
-  tool: string;
-  tokens: number;
-}
-
 export interface Summary {
   generatedAt: string;
   today: { totalTokens: number; costUSD: number };
-  week: { totalTokens: number; costUSD: number };
-  /** Last 14 local days ascending, zero-filled — sparkline-ready. */
+  /** Last 14 UTC days ascending, zero-filled. */
   days: DayPoint[];
   byToolToday: ToolBreakdown[];
-  byTool14d: ToolBreakdown[];
-  topModelsToday: ModelBreakdown[];
-  toolsFound: string[];
-  /** Today's top 5 sessions by tokens (best-effort; empty when the ccusage
-   *  session rollup wasn't available this run). */
-  sessionsToday?: SessionSummary[];
   /** True when a reader bailed on its time budget — numbers may still be converging. */
   partial: boolean;
 }
@@ -51,8 +32,6 @@ export interface WindowLimit {
   usedPercent: number | null;
   windowMinutes: number | null;
   resetsAt: string | null;
-  /** Linear pace projection of when this window hits 100% (watch mode only). */
-  forecastHitAt?: string | null;
 }
 
 export interface CodexLimits {
@@ -85,17 +64,10 @@ export type Event =
   | { type: "hello"; version: string; pid: number }
   | { type: "snapshot"; summary: Summary }
   | { type: "limits"; limits: Limits }
-  | {
-      type: "alert";
-      kind: "threshold" | "reset";
-      provider: string;
-      level?: number;
-      percent: number;
-    }
   | { type: "status"; collecting: boolean; lastFullCollectAt: string | null; error?: string }
   | { type: "heartbeat"; ts: string }
   /** Reply to a stdin {"cmd":"sync","id":...}: the same exit status and JSON
-   *  output the one-shot `sync` command would have produced. */
+   *  output the one-shot `sync` command produces. */
   | { type: "syncResult"; id: string; code: number; output: string };
 
 export const PROTOCOL_VERSION = "1";

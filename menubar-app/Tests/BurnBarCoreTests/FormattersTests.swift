@@ -29,40 +29,12 @@ final class FormattersTests: XCTestCase {
         XCTAssertEqual(Formatters.countdown(to: nil, from: now), "—")
     }
 
-    func testExpiredProviderWindowStopsShowingStalePressureAndReset() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        XCTAssertEqual(
-            Formatters.effectiveLimitPercent(100, resetAt: now.addingTimeInterval(1), now: now),
-            100
-        )
-        XCTAssertEqual(
-            Formatters.effectiveLimitPercent(100, resetAt: now.addingTimeInterval(-1), now: now),
-            0
-        )
-        XCTAssertEqual(Formatters.effectiveLimitPercent(nil, resetAt: now.addingTimeInterval(-1), now: now), nil)
-        XCTAssertNotNil(Formatters.futureReset(now.addingTimeInterval(1), now: now))
-        XCTAssertNil(Formatters.futureReset(now, now: now))
-        XCTAssertNil(Formatters.futureReset(nil, now: now))
-    }
-
     func testParseISOBothForms() {
         // The usage endpoint mixes fractional and plain ISO8601.
         XCTAssertNotNil(Formatters.parseISO("2026-08-02T00:30:00.698242+00:00"))
         XCTAssertNotNil(Formatters.parseISO("2026-08-08T00:00:00Z"))
         XCTAssertNil(Formatters.parseISO("not a date"))
         XCTAssertNil(Formatters.parseISO(nil))
-    }
-
-    func testMeterState() {
-        XCTAssertEqual(MeterState(percent: nil), .normal)
-        XCTAssertEqual(MeterState(percent: 0), .normal)
-        XCTAssertEqual(MeterState(percent: 79.9), .normal)
-        XCTAssertEqual(MeterState(percent: 80), .amber)
-        XCTAssertEqual(MeterState(percent: 94.9), .amber)
-        XCTAssertEqual(MeterState(percent: 95), .critical)
-        XCTAssertEqual(MeterState(percent: 120), .critical)
-        XCTAssertEqual(MeterState.worst(of: [nil, 40, 85]), .amber)
-        XCTAssertEqual(MeterState.worst(of: []), .normal)
     }
 
     func testPercentFormattingClampsPresentation() {
@@ -72,19 +44,21 @@ final class FormattersTests: XCTestCase {
         XCTAssertNil(Formatters.percent(.infinity))
     }
 
-    func testMenuBarTextModes() {
-        let summary = Summary(
-            generatedAt: "2026-08-02T00:00:00Z",
-            today: TotalsLine(totalTokens: 114_130_920, costUSD: 140.52),
-            week: TotalsLine(totalTokens: 2_864_722_751, costUSD: 2366.78),
-            days: [], byToolToday: [], byTool14d: [], topModelsToday: [],
-            toolsFound: ["claude"], partial: false
-        )
-        XCTAssertEqual(MenuBarTextMode.todayTokens.text(summary: summary, worstPercent: 43), "114.1M")
-        XCTAssertEqual(MenuBarTextMode.limitPercent.text(summary: summary, worstPercent: 43.4), "43%")
-        XCTAssertEqual(MenuBarTextMode.todayCost.text(summary: summary, worstPercent: nil), "$141")
-        XCTAssertNil(MenuBarTextMode.iconOnly.text(summary: summary, worstPercent: 43))
-        XCTAssertNil(MenuBarTextMode.todayTokens.text(summary: nil, worstPercent: nil))
-        XCTAssertNil(MenuBarTextMode.limitPercent.text(summary: summary, worstPercent: nil))
+    func testDayStartIsMidnightUTCOnTheUsersClock() throws {
+        let now = try XCTUnwrap(Formatters.parseISO("2026-12-24T12:00:00Z"))
+        let us = Locale(identifier: "en_US")
+        func start(_ zone: String) throws -> String? {
+            Formatters.dayStart(now: now, timeZone: try XCTUnwrap(TimeZone(identifier: zone)), locale: us)?
+                .replacingOccurrences(of: "\u{202F}", with: " ")
+        }
+        XCTAssertEqual(try start("Asia/Kolkata"), "5:30 AM")
+        XCTAssertEqual(try start("America/Los_Angeles"), "4:00 PM")
+        XCTAssertNil(try start("UTC"))
+    }
+
+    func testDayLabel() {
+        XCTAssertEqual(Formatters.dayLabel("2026-12-24"), "\(Calendar.current.shortMonthSymbols[11]) 24")
+        XCTAssertEqual(Formatters.dayLabel("2026-13-01"), "2026-13-01")
+        XCTAssertEqual(Formatters.dayLabel(""), "")
     }
 }
