@@ -2,21 +2,22 @@ import XCTest
 @testable import BurnBarCore
 
 final class FormattersTests: XCTestCase {
-    func testCompactTokens() {
-        XCTAssertEqual(Formatters.compactTokens(0), "0")
-        XCTAssertEqual(Formatters.compactTokens(999), "999")
-        XCTAssertEqual(Formatters.compactTokens(1_234), "1.2K")
-        XCTAssertEqual(Formatters.compactTokens(2_000), "2K")
-        XCTAssertEqual(Formatters.compactTokens(3_400_000), "3.4M")
-        XCTAssertEqual(Formatters.compactTokens(114_130_920), "114.1M")
-        XCTAssertEqual(Formatters.compactTokens(2_864_722_751), "2.9B")
-        XCTAssertEqual(Formatters.compactTokens(-1_500), "-1.5K")
+    func testCompactTokensMatchesTheWebsite() {
+        let expected: [Int: String] = [
+            0: "0", 999: "999", 1_234: "1.2K", 2_000: "2.0K", 3_400_000: "3.4M", 148_000_000: "148.0M",
+            999_960: "1.0M", 999_960_000: "1.00B", 1_551_502_338: "1.55B", 2_864_722_751: "2.86B",
+            1_250_000_000_000: "1.25T", -1_500: "-1.5K",
+        ]
+        for (tokens, text) in expected { XCTAssertEqual(Formatters.compactTokens(tokens), text) }
+        XCTAssertTrue(Formatters.compactTokens(.min).hasPrefix("-"))
     }
 
     func testUSD() {
         XCTAssertEqual(Formatters.usd(1.5), "$1.50")
+        XCTAssertEqual(Formatters.usd(74.9), "$74.90")
         XCTAssertEqual(Formatters.usd(140.52), "$141")
-        XCTAssertEqual(Formatters.usd(0), "$0.00")
+        XCTAssertEqual(Formatters.usd(8_314.2), "$8,314")
+        XCTAssertEqual(Formatters.usd(0), "$0")
     }
 
     func testCountdown() {

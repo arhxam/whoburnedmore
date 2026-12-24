@@ -2,34 +2,25 @@ import Foundation
 
 /// Pure display helpers — unit-tested in BurnBarCoreTests.
 public enum Formatters {
-    /// 999 → "999", 1_234 → "1.2K", 3_400_000 → "3.4M", 2_864_722_751 → "2.9B".
-    /// Trailing ".0" is dropped ("2K", not "2.0K"). Promotes across unit
-    /// boundaries when rounding tips it over (999_950_000 → "1B", not "1000M").
+    /// 999 → "999", 1_234 → "1.2K", 148_000_000 → "148.0M", 1_551_502_338 → "1.55B":
+    /// written like the website, so the same total reads the same in both places.
     public static func compactTokens(_ n: Int) -> String {
         let sign = n < 0 ? "-" : ""
-        // `abs(Int.min)` traps (its magnitude overflows Int); clamp to Int.max.
-        let v = n == Int.min ? Double(Int.max) : Double(abs(n))
-        let units: [(Double, String)] = [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")]
-        for (i, unit) in units.enumerated() {
-            guard v >= unit.0 else { continue }
-            var scaled = (v / unit.0 * 10).rounded() / 10
-            var suffix = unit.1
-            if scaled >= 1000, i > 0 {
-                // rounding pushed it into the next unit (999.95M → "1000M" → "1B")
-                let up = units[i - 1]
-                scaled = (v / up.0 * 10).rounded() / 10
-                suffix = up.1
-            }
-            let s = scaled.truncatingRemainder(dividingBy: 1) == 0
-                ? String(Int(scaled))
-                : String(format: "%.1f", scaled)
-            return "\(sign)\(s)\(suffix)"
+        let v = Double(n.magnitude)
+        let units: [(Double, String, Int)] = [(1e12, "T", 2), (1e9, "B", 2), (1e6, "M", 1), (1e3, "K", 1)]
+        for (i, (size, suffix, digits)) in units.enumerated() where v >= size {
+            let text = String(format: "%.\(digits)f", v / size)
+            // 999,960,000 rounds to 1000.0M: say 1.00B.
+            if text.hasPrefix("1000"), i > 0 { return "\(sign)\(units[i - 1].2 == 2 ? "1.00" : "1.0")\(units[i - 1].1)" }
+            return "\(sign)\(text)\(suffix)"
         }
         return "\(sign)\(Int(v))"
     }
 
+    /// Whole dollars from $100, cents below: "$8,314", "$74.90", "$0".
     public static func usd(_ v: Double) -> String {
-        v >= 100 ? String(format: "$%.0f", v) : String(format: "$%.2f", v)
+        let digits = v >= 100 || v == 0 ? 0 : 2
+        return "$" + v.formatted(.number.precision(.fractionLength(digits)).locale(Locale(identifier: "en_US")))
     }
 
     /// A limit may briefly report above 100 after the provider has exhausted it.
