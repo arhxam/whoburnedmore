@@ -9,7 +9,7 @@ export * from "./pricing.js";
  * Calendar date in YYYY-MM-DD, in the SUBMITTING MACHINE'S LOCAL timezone —
  * not UTC. Every reader (native claude/codex, ccusage, cursor) buckets by
  * local day, `SubmitPayload.tzOffsetMinutes` carries the zone, and the
- * leaderboard's day windows assume it.
+ * API assigns observed usage to UTC for profiles and leaderboards.
  */
 export const DateString = z
   .string()
@@ -261,10 +261,8 @@ export const SubmitPayload = z.object({
   /**
    * The submitter's local UTC offset in minutes EAST of UTC (IST = +330,
    * US-Pacific DST = -420; i.e. `-new Date().getTimezoneOffset()`). ccusage dates
-   * usage in this local zone, so the server uses the offset to compute each
-   * member's daily/weekly leaderboard window in THEIR calendar day rather than a
-   * UTC one. Back-compat: omittable — older CLIs don't send it and the board falls
-   * back to its default offset. Range clamps to real zones (UTC-14..+14).
+   * usage in this local zone. The server uses it to distinguish an ongoing local day from historical imports after UTC
+   * midnight. Older clients can omit the offset.
    */
   tzOffsetMinutes: z.number().int().min(-840).max(840).optional(),
 });
@@ -505,6 +503,8 @@ export interface InsightsResponse {
 }
 
 export interface UserProfileResponse {
+  /** UTC instant used for the pace, streak and ranks in this response. */
+  usageAsOf?: string;
   launch?: LaunchStatusResponse;
   /** True when profile detail is intentionally hidden during the launch gate. */
   redacted?: boolean;
@@ -629,7 +629,7 @@ export interface UserProfileResponse {
   hourly: Array<{ hour: number; tokens: number; costUSD: number }>;
   /**
    * Recent aggregate usage blocks. The web dashboard re-buckets these in the
-   * viewer's browser timezone so "hourly burn today" follows local time.
+   * UTC calendar so hourly charts agree with daily scores.
    * Optional for back-compat with older API responses.
    */
   hourlyBlocks?: Array<{ startTime: string; tokens: number; costUSD: number }>;
@@ -714,6 +714,7 @@ export type DeviceTokenResponse =
 
 export interface SubmitResponse {
   ok: true;
+  /** Rows accepted for processing, not rows changed (see `frozenDates`). */
   upserted: number;
   totalTokens: number;
   totalCostUSD: number;
@@ -741,6 +742,12 @@ export interface SubmitResponse {
    * least one day was quarantined.
    */
   quarantinedDates?: string[];
+  /**
+   * Days older than the editable window where this submit reported more tokens
+   * than the server holds. The stored day was kept, which is why the server
+   * total can be lower than the client's. Present only when there is one.
+   */
+  frozenDates?: string[];
   /** Set when a `board` code was supplied and the user joined it. */
   boardCode?: string;
   /** Full URL of the friends board, e.g. https://whoburnedmore.com/boards/<code>. */
