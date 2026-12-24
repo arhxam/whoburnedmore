@@ -3,6 +3,7 @@ import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DaySampler, dayQuotas } from "../verify-sample.js";
 import type { ParsedRequest } from "./claude.js";
 
 export class VerificationMemoryError extends Error {}
@@ -14,10 +15,9 @@ const MAX_GROUP_BYTES = 16 * 1024 * 1024;
 const MAX_SELECTED_BYTES = 64 * 1024 * 1024;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
-type Entry = { request: ParsedRequest; ordinal: number };
+type Entry = { request: ParsedRequest };
 
-const size = ({ request: r }: Entry) => 256 + 2 * (r.key.length + r.model.length + r.date.length);
-const newestFirst = (a: Entry, b: Entry) => b.request.ts - a.request.ts || a.ordinal - b.ordinal;
+const size = (r: ParsedRequest) => 256 + 2 * (r.key.length + r.model.length + r.date.length);
 
 /** Content-free request storage for `verify`. Requests stay in memory until the
  * deduped set passes `spillBytes`; only larger histories are partitioned into
@@ -27,24 +27,22 @@ export class VerificationStore {
   private pending = new Map<string, Entry>();
   private pendingBytes = 0;
   private readonly buckets = new Set<string>();
-  private ordinal = 0;
 
   constructor(
     private readonly tokens: (request: ParsedRequest) => number,
     private readonly spillBytes = SPILL_BYTES,
   ) {}
 
-  /** Keep the highest-token copy of each key, in first-seen position. Returns
-   * the growth in retained bytes. */
+  /** Keep the highest-token copy of each key. Returns the growth in retained bytes. */
   private keepLargest(into: Map<string, Entry>, entry: Entry): number {
     const previous = into.get(entry.request.key);
     if (previous && this.tokens(entry.request) <= this.tokens(previous.request)) return 0;
-    into.set(entry.request.key, { request: entry.request, ordinal: previous?.ordinal ?? entry.ordinal });
-    return size(entry) - (previous ? size(previous) : 0);
+    into.set(entry.request.key, entry);
+    return size(entry.request) - (previous ? size(previous.request) : 0);
   }
 
   add(request: ParsedRequest): void {
-    this.pendingBytes += this.keepLargest(this.pending, { request, ordinal: this.ordinal++ });
+    this.pendingBytes += this.keepLargest(this.pending, { request });
     if (this.pendingBytes > this.spillBytes) this.spill();
   }
 
@@ -74,19 +72,13 @@ export class VerificationStore {
     this.pendingBytes = 0;
   }
 
-  async newest(limit: number, deadline: number, now: () => number): Promise<ParsedRequest[]> {
-    let selected: Entry[] = [];
-    const select = (entries: Iterable<Entry>) => {
-      selected = selected.concat([...entries]).sort(newestFirst).slice(0, limit);
-      if (selected.reduce((bytes, entry) => bytes + size(entry), 0) > MAX_SELECTED_BYTES) {
-        throw new VerificationMemoryError();
-      }
-    };
+  /** The deduped requests, one group at a time. A request's copies all share a
+   *  group, so only one group has to fit in memory. */
+  private async *groups(deadline: number, now: () => number): AsyncGenerator<Iterable<Entry>> {
     if (!this.directory) {
-      select(this.pending.values());
-      return selected.map((entry) => entry.request);
+      yield this.pending.values();
+      return;
     }
-    this.spill();
     for (const path of this.buckets) {
       if (now() > deadline) throw new Error("Verification collection timed out");
       const records = new Map<string, Entry>();
@@ -97,9 +89,35 @@ export class VerificationStore {
         retainedBytes += this.keepLargest(records, JSON.parse(line) as Entry);
         if (retainedBytes > MAX_GROUP_BYTES) throw new VerificationMemoryError();
       }
-      select(records.values());
+      yield records.values();
     }
-    return selected.map((entry) => entry.request);
+  }
+
+  /** At most `limit` requests, newest first, with every day represented (see
+   *  verify-sample.ts). `total` is how many there were to choose from. */
+  async sample(
+    limit: number,
+    deadline: number,
+    now: () => number,
+  ): Promise<{ requests: ParsedRequest[]; total: number }> {
+    if (this.directory) this.spill();
+    const counts = new Map<string, number>();
+    let total = 0;
+    for await (const group of this.groups(deadline, now)) {
+      for (const { request } of group) {
+        counts.set(request.date, (counts.get(request.date) ?? 0) + 1);
+        total += 1;
+      }
+    }
+    const sampler = new DaySampler(counts, dayQuotas(counts, limit));
+    for await (const group of this.groups(deadline, now)) {
+      for (const { request } of group) sampler.add(request);
+    }
+    const requests = sampler.result();
+    if (requests.reduce((bytes, r) => bytes + size(r), 0) > MAX_SELECTED_BYTES) {
+      throw new VerificationMemoryError();
+    }
+    return { requests, total };
   }
 
   private readonly onSignal = (signal: NodeJS.Signals): void => {

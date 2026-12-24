@@ -50,6 +50,14 @@ const activeCollectorProcesses = new Set<ChildProcess>();
 // The CLI's foreground throughput cap is too expensive for a resident menu-bar
 // utility. Bound ALL parser calls, including session and fast-tier work.
 const MAX_BACKGROUND_PARSERS = 2;
+const PARSER_TIMEOUT_MS = 25_000;
+/**
+ * Codex alone gets longer: its parser re-reads the whole session archive every
+ * time, so a history too big for one read never appeared at all. The app stops
+ * waiting for a sync after 150 s, which this, the other parsers (25 s), the
+ * Codex proof (45 s) and the upload (SYNC_SUBMIT_TOTAL_MS, 30 s) must share.
+ */
+const CODEX_PARSER_TIMEOUT_MS = 50_000;
 let parserSlots = 0;
 let parserGeneration = 0;
 const parserWaiters: Array<() => void> = [];
@@ -230,6 +238,7 @@ async function runCcusageBinary(
   command: CcusageCommand,
   args: string[],
   env?: NodeJS.ProcessEnv,
+  timeoutMs: number = PARSER_TIMEOUT_MS,
 ): Promise<unknown | null> {
   const generation = parserGeneration;
   if (parserSlots >= MAX_BACKGROUND_PARSERS) {
@@ -246,7 +255,7 @@ async function runCcusageBinary(
         {
           encoding: "utf8",
           maxBuffer: 32 * 1024 * 1024,
-          timeout: 25_000,
+          timeout: timeoutMs,
           ...(env ? { env: { ...process.env, ...env } } : {}),
         },
         (error, stdout) => {
@@ -315,6 +324,7 @@ async function collectFreshCodex(
       command,
       ["codex", "daily", "--json", "--offline"],
       env,
+      CODEX_PARSER_TIMEOUT_MS,
     );
     if (json !== null) {
       const entries = mapCcusageDaily("codex", json);

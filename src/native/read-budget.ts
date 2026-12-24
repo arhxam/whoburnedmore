@@ -21,10 +21,11 @@ export const NATIVE_READ_BUDGET_MS = 45_000;
 export const FOREGROUND_READ_BUDGET_MS = 180_000;
 
 /**
- * Ceiling for a background run. After the native read, the Claude and Codex
- * ccusage passes may each use the same budget again, so a run takes up to three
- * times this. It has to end before the next 15-minute tick (cron would start a
- * second copy) and before Windows stops the task at 14 minutes.
+ * Ceiling for a background run, and what its Codex pass always gets. After the
+ * native read, the Claude and Codex ccusage passes may each use this again, so a
+ * run takes up to three times this plus the submit (SUBMIT_TOTAL_MS in api.ts).
+ * It has to end before the next 15-minute tick (cron would start a second copy)
+ * and before Windows stops the task at 14 minutes.
  */
 export const MAX_BACKGROUND_READ_BUDGET_MS = 4 * 60_000;
 

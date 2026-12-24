@@ -114,4 +114,10 @@ describe("buildStatusReport — version staleness", () => {
     const legacy = buildStatusReport(base()).join("\n");
     expect(legacy).not.toContain("• CLI:");
   });
+
+  it("doesn't call a sync up to date when it had to leave an agent out", () => {
+    const out = buildStatusReport(base({ lastSyncMissing: ["Codex"] })).join("\n");
+    expect(out).toContain("left out Codex");
+    expect(out).not.toMatch(/Fresh/);
+  });
 });

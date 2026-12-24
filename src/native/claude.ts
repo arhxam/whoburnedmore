@@ -527,6 +527,9 @@ export async function collectClaudeNative(
   };
 }
 
+/** Most requests one `verify` upload carries. */
+export const VERIFY_MAX_REQUESTS = 50_000;
+
 export type VerifyFailureReason = "memory-budget" | "unreadable" | "too-large" | "temp-storage";
 
 function verifyFailureReason(error: unknown): VerifyFailureReason {
@@ -546,10 +549,18 @@ function verifyFailureReason(error: unknown): VerifyFailureReason {
 export async function collectClaudeRequests(
   env = process.env,
   opts: { budgetMs?: number; now?: () => number; maxFileBytes?: number; maxRequestBytes?: number } = {},
-): Promise<{ requests: ParsedRequest[]; found: boolean; timedOut?: boolean; failureReason?: VerifyFailureReason }> {
+): Promise<{
+  requests: ParsedRequest[];
+  found: boolean;
+  timedOut?: boolean;
+  /** There were more requests than fit one upload: these are a per-day sample. */
+  sampled?: boolean;
+  failureReason?: VerifyFailureReason;
+}> {
   const dirs = resolveClaudeProjectDirs(env);
   const files: string[] = [];
-  for (const dir of dirs) files.push(...(await listJsonl(dir)));
+  // Not push(...): spreading a six-figure listing overflows the stack.
+  for (const dir of dirs) for (const f of await listJsonl(dir)) files.push(f);
   if (files.length === 0) return { requests: [], found: false };
 
   const now = opts.now ?? Date.now;
@@ -601,9 +612,16 @@ export async function collectClaudeRequests(
         return { requests: [], found: false, failureReason: read.reason === "too-large" ? "too-large" : "unreadable" };
       }
     }
-    const requests = disk ? await disk.newest(50_001, deadline, now) : [...acc.values()];
+    const { requests, total } = disk
+      ? await disk.sample(VERIFY_MAX_REQUESTS, deadline, now)
+      : { requests: [...acc.values()], total: acc.size };
     if (now() > deadline) return { requests: [], found: false, timedOut: true };
-    return { requests, found: true, ...(skipped ? { timedOut: true } : {}) };
+    return {
+      requests,
+      found: true,
+      ...(total > requests.length ? { sampled: true } : {}),
+      ...(skipped ? { timedOut: true } : {}),
+    };
   } catch (error) {
     const failureReason = verifyFailureReason(error);
     return failureReason === "unreadable" && now() > deadline

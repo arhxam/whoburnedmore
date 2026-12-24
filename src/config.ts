@@ -28,6 +28,9 @@ export interface CliConfig {
    *  reporting — a truer signal than the log file's mtime, which moves on any
    *  write (including errors). */
   lastSyncAt?: number;
+  /** Agents the last sync had to leave out because their history could not be
+   *  read ("Codex", "Claude Code"), so `status` doesn't call it up to date. */
+  lastSyncMissing?: string[];
   /** Epoch ms after the one-time launch-open desktop notification was delivered. */
   launchNotificationDeliveredAt?: number;
   /** Epoch ms when this machine's device key got a definitive bind answer from
@@ -74,6 +77,10 @@ export function loadConfig(dir: string = defaultConfigDir()): CliConfig | null {
     if (typeof parsed.handle === "string") config.handle = parsed.handle;
     if (typeof parsed.lastSyncAt === "number" && Number.isFinite(parsed.lastSyncAt))
       config.lastSyncAt = parsed.lastSyncAt;
+    if (Array.isArray(parsed.lastSyncMissing)) {
+      const missing = parsed.lastSyncMissing.filter((v): v is string => typeof v === "string");
+      if (missing.length > 0) config.lastSyncMissing = missing;
+    }
     if (
       typeof parsed.launchNotificationDeliveredAt === "number" &&
       Number.isFinite(parsed.launchNotificationDeliveredAt)
@@ -129,9 +136,13 @@ export function ensureAnonKey(dir: string = defaultConfigDir()): string {
 export function recordSync(
   dir: string = defaultConfigDir(),
   when: number = Date.now(),
+  /** Agents left out of this sync; omit to leave the stored list alone. */
+  missing?: string[],
 ): void {
-  const config = loadConfig(dir) ?? {};
-  saveConfig(dir, { ...config, lastSyncAt: when });
+  const config = { ...loadConfig(dir), lastSyncAt: when };
+  if (missing) config.lastSyncMissing = missing;
+  if (config.lastSyncMissing?.length === 0) delete config.lastSyncMissing;
+  saveConfig(dir, config);
 }
 
 /** Stamp that the server gave a definitive answer to this machine's device-key

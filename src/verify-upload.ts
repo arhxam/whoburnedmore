@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
 import type { VerifyRequestRecord } from "./shared.js";
-import type { ParsedRequest } from "./native/claude.js";
+import { VERIFY_MAX_REQUESTS, type ParsedRequest } from "./native/claude.js";
+import { sampleByDay } from "./verify-sample.js";
 
-/** Convert a local scan into the bounded, content-free verification payload. */
+/** Convert a local scan into the bounded, content-free verification payload.
+ *  `partial` says the scan itself left requests out (timed out or sampled). */
 export function prepareVerifyUpload(
   requests: ParsedRequest[],
-  scanTimedOut: boolean,
-  cap = 50_000,
+  partial: boolean,
+  cap = VERIFY_MAX_REQUESTS,
 ): { records: VerifyRequestRecord[]; truncated: boolean } {
-  const sorted = requests.slice().sort((a, b) => b.ts - a.ts);
-  const truncated = scanTimedOut || sorted.length > cap;
-  const capped = sorted.length > cap ? sorted.slice(0, cap) : sorted;
+  const truncated = partial || requests.length > cap;
+  const capped = requests.length > cap
+    ? sampleByDay(requests, cap)
+    : requests.slice().sort((a, b) => b.ts - a.ts);
   const records = capped.map((r) => ({
     date: r.date,
     ts: r.ts,

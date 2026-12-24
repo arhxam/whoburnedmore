@@ -23,6 +23,7 @@ import { join, sep } from "node:path";
 import type { DailyUsageEntry } from "./shared.js";
 import type { NativeCollectResult } from "./native/claude.js";
 import { nativeCachePath, readFilesWithCache } from "./native/file-cache.js";
+import { readJsonlStream } from "./native/jsonl-stream.js";
 import { readBudgetMs } from "./native/read-budget.js";
 import { localUsageDate } from "./native/usage-date.js";
 import { estimateCostUSD } from "./pricing.js";
@@ -189,6 +190,10 @@ export const CONTINUE_CACHE_VERSION = 2;
 // Compact per-file cache row: [date, model, in, out, cost, requestCount].
 type CachedRow = [string, string, number, number, number, number];
 
+function toCachedRow(e: DailyUsageEntry): CachedRow {
+  return [e.date, e.model, e.inputTokens, e.outputTokens, e.costUSD, e.requestCount ?? 0];
+}
+
 export interface CollectContinueOpts {
   /** Continue home dir (default `~/.continue`); the reader scans `<dir>/dev_data`. */
   continueDir?: string;
@@ -197,6 +202,7 @@ export interface CollectContinueOpts {
   now?: () => number;
   cachePath?: string;
   maxFiles?: number;
+  maxFileBytes?: number;
 }
 
 /**
@@ -228,15 +234,22 @@ export async function collectContinue(
     files,
     cachePath: opts.cachePath ?? nativeCachePath("continue", env),
     version: CONTINUE_CACHE_VERSION,
-    parseFile: (content) =>
-      parseContinueJsonl(content).map((e) => [
-        e.date,
-        e.model,
-        e.inputTokens,
-        e.outputTokens,
-        e.costUSD,
-        e.requestCount ?? 0,
-      ]),
+    parseFile: (content) => parseContinueJsonl(content).map(toCachedRow),
+    // A ledger over the whole-file cap is streamed: skipping it would send its
+    // days too low. A line that long can't be a token record.
+    streamFile: async (path, stopAt) => {
+      const records: unknown[] = [];
+      const read = await readJsonlStream(path, (line) => {
+        try {
+          if (line.trim()) records.push(JSON.parse(line));
+        } catch {
+          // skip corrupt line
+        }
+      }, { deadline: stopAt, now, skipOversizedLine: () => true });
+      return read.ok ? { ok: true, items: mapContinueRecords(records).map(toCachedRow) } : read;
+    },
+    streamOversizedOnly: true,
+    ...(opts.maxFileBytes === undefined ? {} : { maxFileBytes: opts.maxFileBytes }),
     ...(denied ? { keepCached: (path: string) => denied.some((dir) => path.startsWith(dir + sep)) } : {}),
     deadline,
     now,

@@ -47,7 +47,7 @@ describe("large Claude transcripts", () => {
     }
   });
 
-  it("verifies the newest upload window when distinct history exceeds the retained-data budget", async () => {
+  it("samples every day of the history when distinct history exceeds the retained-data budget", async () => {
     const { dir, project, env } = await corpus();
     try {
       const session = join(project, "history.jsonl");
@@ -64,10 +64,16 @@ describe("large Claude transcripts", () => {
       }
       const result = await collectClaudeRequests(env, { budgetMs: 180_000 });
       expect(result.found).toBe(true);
-      const selected = prepareVerifyUpload(result.requests, false);
+      const selected = prepareVerifyUpload(result.requests, result.sampled === true);
       expect(selected.records).toHaveLength(50_000);
-      expect(selected.records[0].outputTokens).toBe(199_999);
-      expect(selected.records[49_999].outputTokens).toBe(150_000);
+      // 200,000 requests, one second apart: at least two whole days and a part.
+      const first = selected.records.at(-1)!;
+      expect(first.ts).toBeLessThan(Date.UTC(2026, 0, 1, 1));
+      const perDay = new Map<string, number>();
+      for (const r of selected.records) perDay.set(r.date, (perDay.get(r.date) ?? 0) + 1);
+      expect(perDay.size).toBeGreaterThanOrEqual(3);
+      expect(Math.min(...perDay.values())).toBeGreaterThan(5_000);
+      expect(new Set(selected.records.map((r) => r.reqHash)).size).toBe(50_000);
       expect(selected.truncated).toBe(true);
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -120,7 +126,7 @@ describe("large Claude transcripts", () => {
         model: "x".repeat(8 * 1024 * 1024),
         inputTokens: 0, outputTokens: 1, cacheCreationTokens: 0, cacheReadTokens: 0,
       });
-      await expect(store.newest(50_001, Infinity, Date.now))
+      await expect(store.sample(50_000, Infinity, Date.now))
         .rejects.toBeInstanceOf(VerificationMemoryError);
     } finally {
       store.close();
@@ -139,9 +145,10 @@ describe("large Claude transcripts", () => {
     const before = await files();
     try {
       for (const row of rows) { memory.add(row); disk.add(row); }
-      const expected = await memory.newest(500, Infinity, Date.now);
-      expect(expected).toHaveLength(500);
-      expect(await disk.newest(500, Infinity, Date.now)).toEqual(expected);
+      const expected = await memory.sample(500, Infinity, Date.now);
+      expect(expected.requests).toHaveLength(500);
+      expect(expected.total).toBe(1_000);
+      expect(await disk.sample(500, Infinity, Date.now)).toEqual(expected);
       expect((await files()).length).toBeGreaterThan(before.length);
     } finally {
       disk.close();

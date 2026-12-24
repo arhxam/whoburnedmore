@@ -16,7 +16,10 @@ import { NATIVE_READ_BUDGET_MS } from "./native/read-budget.js";
 // tokens — never arguments, content, project/repo names, or conversation titles.
 // Best-effort and bounded so a huge ~/.claude never makes the CLI hang.
 
-const MAX_FILES = 5000;
+/** Newest transcripts per root. Parses are cached per file and the scan has a
+ *  time budget, so this only bounds the listing: at 5,000 a heavy user's
+ *  breakdown could never be complete. */
+const MAX_FILES = 20_000;
 /**
  * Wall-clock budget for the whole attribution scan. It used to be 12s and re-read
  * the ENTIRE transcript corpus on every run with no cache — so under the launchd

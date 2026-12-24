@@ -47,7 +47,11 @@ import {
   type SlowTier,
 } from "./collector.js";
 
-const SIDECAR_CLI_VERSION = "burnbar-0.8.10";
+/** Retries included. BurnBar syncs again soon, and the app stops waiting for a
+ *  sync after 150 s (see CODEX_PARSER_TIMEOUT_MS in collector.ts). */
+const SYNC_SUBMIT_TOTAL_MS = 30_000;
+
+const SIDECAR_CLI_VERSION = "burnbar-0.8.11";
 
 function syncConfig(env: NodeJS.ProcessEnv) {
   return loadConfig(env.WHOBURNEDMORE_CONFIG_DIR);
@@ -204,13 +208,13 @@ async function submitWithRefresh(
   configDir: string | undefined,
 ): Promise<SubmitResponse> {
   try {
-    return await submit(token, payload);
+    return await submit(token, payload, { totalMs: SYNC_SUBMIT_TOTAL_MS });
   } catch (err) {
     if (err instanceof UnauthorizedError && refreshToken) {
       const healed = await refreshCliToken(refreshToken);
       if (healed) {
         saveAuth(configDir, { cliToken: healed.token, handle: healed.handle });
-        return submit(healed.token, payload);
+        return submit(healed.token, payload, { totalMs: SYNC_SUBMIT_TOTAL_MS });
       }
     }
     throw err;

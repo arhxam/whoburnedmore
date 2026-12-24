@@ -311,7 +311,8 @@ async function listJsonl(dir: string): Promise<string[]> {
   const out: string[] = [];
   for (const d of dirents) {
     const full = join(dir, d.name);
-    if (d.isDirectory()) out.push(...(await listJsonl(full)));
+    // Not push(...): spreading a six-figure listing overflows the stack.
+    if (d.isDirectory()) for (const f of await listJsonl(full)) out.push(f);
     else if (d.isFile() && d.name.endsWith(".jsonl")) out.push(full);
   }
   return out;

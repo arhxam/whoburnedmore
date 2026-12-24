@@ -1,3 +1,5 @@
+import type { SubmitResponse } from "./shared.js";
+import type { IncompleteCodexRead } from "./collect.js";
 import type { IncompleteRead } from "./native/claude.js";
 
 export function formatTokens(n: number): string {
@@ -158,4 +160,73 @@ export function incompleteClaudeLogLine(read: IncompleteRead, now: Date = new Da
     ? "the next sync continues from here"
     : "run `npx whoburnedmore --dry-run` for details";
   return `[${now.toISOString()}] Claude Code usage not sent: ${claudeReadProgress(read)}; ${next}`;
+}
+
+/** Tell the user that Codex is missing from this run (see incompleteClaudeLines). */
+export function incompleteCodexLines(read: IncompleteCodexRead): string[] {
+  return [
+    `  ⚠ Codex usage is NOT included in this run: ${codexReadProblem(read)}.`,
+    "    Codex numbers already on your page stay as they are.",
+    read.timedOut
+      ? "    Run again when the machine is idle. To allow more time, set WHOBURNEDMORE_READ_BUDGET_MS (milliseconds, e.g. 1200000 for 20 minutes)."
+      : "    Run again; if it keeps happening, `npx ccusage@latest codex daily` shows the error.",
+  ];
+}
+
+/** The same notice as one line for the background log. */
+export function incompleteCodexLogLine(read: IncompleteCodexRead, now: Date = new Date()): string {
+  return `[${now.toISOString()}] Codex usage not sent: ${codexReadProblem(read)}; the next sync tries again`;
+}
+
+function codexReadProblem(read: IncompleteCodexRead): string {
+  return read.timedOut
+    ? "its session history took too long to read"
+    : "its session history could not be read";
+}
+
+/** "2026-12-01, 2026-12-02", shortened when there are many. */
+function dayList(dates: readonly string[], max = 10): string {
+  const shown = dates.slice(0, max).map((d) => sanitizeServerText(String(d))).join(", ");
+  return dates.length > max ? `${shown} and ${dates.length - max} more` : shown;
+}
+
+/**
+ * Days of this sync that don't count in full right now, and what that means.
+ * `notice` lines matter to the user; `detail` lines are background, and the
+ * older-days one can come back on every sync.
+ */
+export function dayStatusLines(
+  result: Pick<
+    SubmitResponse,
+    "pendingApproval" | "quarantinedDates" | "rejectedDates" | "frozenDates"
+  >,
+): Array<{ tone: "notice" | "detail"; text: string }> {
+  const lines: Array<{ tone: "notice" | "detail"; text: string }> = [];
+  const add = (dates: string[] | undefined, title: (days: string) => string, detail: string) => {
+    if (!Array.isArray(dates) || dates.length === 0) return;
+    lines.push({ tone: "notice", text: `  ${title(dayList(dates))}` }, { tone: "detail", text: `  ${detail}` });
+  };
+  add(
+    result.pendingApproval,
+    (days) => `Waiting for a review: ${days}`,
+    "Very large days are checked by a person before they count on the leaderboard. Your numbers are saved. A short note at whoburnedmore.com/appeal speeds it up.",
+  );
+  add(
+    result.quarantinedDates,
+    (days) => `Not on the leaderboard for now: ${days}`,
+    "These days look very different from your others. Your data is kept, not deleted; ask for a review at whoburnedmore.com/appeal to have them restored.",
+  );
+  add(
+    result.rejectedDates,
+    (days) => `Left out: ${days}`,
+    "A day is left out when it is above 100B tokens or $100k, or dated in the future (check this machine's clock). Everything else synced.",
+  );
+  if (Array.isArray(result.frozenDates) && result.frozenDates.length > 0) {
+    const n = result.frozenDates.length;
+    lines.push({
+      tone: "detail",
+      text: `  ${n === 1 ? "1 older day keeps its" : `${n} older days keep their`} stored total: days more than 7 days old no longer change (${dayList(result.frozenDates, 3)}).`,
+    });
+  }
+  return lines;
 }

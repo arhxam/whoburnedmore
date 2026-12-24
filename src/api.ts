@@ -8,6 +8,7 @@ import type {
 } from "./shared.js";
 import { readTextResponseCapped } from "./http-bounds.js";
 import { sanitizeServerText } from "./output.js";
+import { capPayloadBytes } from "./payload-cap.js";
 
 const DEFAULT_API_BASE = "https://api.whoburnedmore.com";
 const MAX_SERVER_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -151,12 +152,24 @@ export async function readJson<T>(res: Response): Promise<T> {
   }
 }
 
+/** Bound on one request, so a hung server can't hang the CLI. */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** Waits before the second and third attempt at a submit. */
+const SUBMIT_BACKOFF_MS = [2_000, 6_000];
+/**
+ * All attempts at one submit, waits included. A background run may already have
+ * spent about 12 minutes reading, and Windows ends it at 14.
+ */
+export const SUBMIT_TOTAL_MS = 90_000;
+
 async function send<T>(
   method: "POST" | "DELETE",
   path: string,
   body: unknown,
   token?: string,
-): Promise<{ status: number; body: T }> {
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): Promise<{ status: number; body: T; retryAfterMs?: number }> {
+  const url = `${apiBase()}${path}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   // A signed-in run presents its CLI bearer token so the server attributes the
   // usage to the account (the authenticated /v1/submit path) instead of trusting
@@ -164,21 +177,37 @@ async function send<T>(
   if (token) headers.Authorization = `Bearer ${token}`;
   let res: Response;
   try {
-    res = await fetch(`${apiBase()}${path}`, {
+    res = await fetch(url, {
       method,
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       // Bound the request so a slow/black-holing/hostile server can't hang the CLI
       // — or the unattended 15-minute background sync — indefinitely.
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeoutMs),
       redirect: "error",
     });
-  } catch {
+  } catch (err) {
     throw new Error(
-      "couldn't reach the leaderboard server — check your connection and try again",
+      (err as Error | undefined)?.name === "TimeoutError"
+        ? "the leaderboard server took too long to answer — try again in a minute"
+        : "couldn't reach the leaderboard server — check your connection and try again",
     );
   }
-  return { status: res.status, body: await readJson<T>(res) };
+  const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
+  return {
+    status: res.status,
+    body: await readJson<T>(res),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
+}
+
+/** `Retry-After` in milliseconds: either seconds or an HTTP date. */
+export function parseRetryAfter(value: string | null, now = Date.now()): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? Math.max(0, at - now) : undefined;
 }
 
 async function post<T>(
@@ -192,8 +221,8 @@ async function post<T>(
 /**
  * Upload the per-request forensic skeleton for a delisted account
  * (`whoburnedmore verify`). Authenticated with the CLI bearer token — the server
- * ties it to the signed-in account, analyzes it, and either relists the user
- * (pass), keeps them delisted (fail), or routes it to a human (review).
+ * ties it to the signed-in account, analyzes it, and attaches the result to the
+ * account's review. It never relists anyone by itself.
  */
 export async function verifyUsage(
   token: string,
@@ -314,6 +343,54 @@ export async function bindDeviceKey(
   }
 }
 
+/** The server refused a submit for good (a 4xx other than 401/429, or a 5xx/429
+ *  that outlasted the retries). `status` lets the caller tell the two apart. */
+export class SubmitRejectedError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "SubmitRejectedError";
+  }
+}
+
+type SubmitReply =
+  | SubmitResponse
+  | { error: string; details?: string[]; reason?: string | null; appealUrl?: string };
+
+/**
+ * Post a submit, retrying what may pass by itself: no answer, 429 and 5xx. The
+ * server overwrites rows with the same values, so a submit that did land before
+ * the connection dropped can be sent again safely.
+ */
+async function postSubmit(
+  token: string,
+  payload: SubmitPayload,
+  opts: { totalMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number },
+): Promise<{ status: number; body: SubmitReply }> {
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const deadline = now() + (opts.totalMs ?? SUBMIT_TOTAL_MS);
+  for (let attempt = 0; ; attempt++) {
+    const timeoutMs = Math.max(1_000, Math.min(REQUEST_TIMEOUT_MS, deadline - now()));
+    let reply: Awaited<ReturnType<typeof send<SubmitReply>>> | undefined;
+    let failure: unknown;
+    try {
+      reply = await send<SubmitReply>("POST", "/v1/submit", payload, token, timeoutMs);
+      if (reply.status !== 429 && reply.status < 500) return reply;
+    } catch (err) {
+      failure = err;
+    }
+    const backoff = SUBMIT_BACKOFF_MS[attempt];
+    const wait = Math.max(backoff ?? 0, reply?.retryAfterMs ?? 0);
+    // Out of attempts, or told to wait longer than this run can: the next
+    // scheduled sync carries the same totals.
+    if (backoff === undefined || now() + wait + 1_000 > deadline) {
+      if (reply) return reply;
+      throw failure;
+    }
+    await sleep(wait);
+  }
+}
+
 /**
  * Submit usage as a SIGNED-IN user: the token authenticates the account, so no
  * key rides in the body and a fabricated POST can't target someone else. Throws
@@ -322,11 +399,9 @@ export async function bindDeviceKey(
 export async function submit(
   token: string,
   payload: SubmitPayload,
+  opts: { totalMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
 ): Promise<SubmitResponse> {
-  const { status, body } = await post<
-    | SubmitResponse
-    | { error: string; details?: string[]; reason?: string | null; appealUrl?: string }
-  >("/v1/submit", payload, token);
+  const { status, body } = await postSubmit(token, capPayloadBytes(payload), opts);
   if (status === 401) throw new UnauthorizedError();
   if (status !== 200) {
     const err = body as {
@@ -343,12 +418,15 @@ export async function submit(
       const appeal = err.appealUrl
         ? `\n  If you think this is a mistake, appeal at: ${serverText(err.appealUrl)}`
         : "";
-      throw new Error(`Your account is blocked.${reason}${appeal}`);
+      throw new SubmitRejectedError(`Your account is blocked.${reason}${appeal}`, status);
     }
     const details = err.details?.length
       ? `\n  - ${err.details.map((d) => serverText(d) ?? "").join("\n  - ")}`
       : "";
-    throw new Error(`${serverText(err.error) ?? `submit failed (HTTP ${status})`}${details}`);
+    throw new SubmitRejectedError(
+      `${serverText(err.error) ?? `submit failed (HTTP ${status})`}${details}`,
+      status,
+    );
   }
   return body as SubmitResponse;
 }
