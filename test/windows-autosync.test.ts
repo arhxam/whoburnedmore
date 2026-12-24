@@ -131,6 +131,21 @@ describe("Windows task reconciliation", () => {
       .replace("<StopAtDurationEnd>false</StopAtDurationEnd>", "");
     expect(windowsTaskDrift(omittedDefaults, launcher, opts)).toBe("ok");
   });
+  it("accepts a non-ASCII user folder that schtasks printed in a legacy code page", () => {
+    const written = { ...opts, configDir: "C:\\Users\\José 東京\\.config\\whoburnedmore" };
+    const expected = buildWindowsTaskXml(written);
+    const wsh = buildWindowsLauncher(written);
+    // cp437: é is the single byte 0x82, and characters it lacks become "?".
+    const cp437 = decodeTaskXml(Buffer.from(expected.replaceAll("é", "\u0082").replaceAll("東京", "??"), "latin1"));
+    expect(cp437).not.toContain("José");
+    expect(windowsTaskDrift(cp437, wsh, written)).toBe("ok");
+    // Shift-JIS bytes, whose second byte can itself be ASCII.
+    const sjis = Buffer.from(expected.replaceAll("é", "e").replaceAll("東京", "\u0093\u008c\u008b\u009e"), "latin1");
+    expect(windowsTaskDrift(decodeTaskXml(sjis), wsh, written)).toBe("ok");
+    // The readable part still has to match.
+    expect(windowsTaskDrift(cp437.replaceAll("whoburnedmore", "elsewhere"), wsh, written)).toBe("drift");
+    expect(windowsTaskDrift(cp437.replaceAll("Users", "Other"), wsh, written)).toBe("drift");
+  });
   it("repairs legacy npm.cmd actions, missing files and stale versions/env", () => {
     expect(windowsTaskDrift(null, null, opts)).toBe("absent");
     expect(windowsTaskDrift(xml, null, opts)).toBe("drift");
@@ -278,7 +293,8 @@ describe.skipIf(process.platform !== "win32")("native Windows launcher", () => {
   });
   it.skipIf(!process.env.CI)("round-trips the task definition through the real Windows scheduler", async () => {
     const { spawnSync: realSpawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
-    const configDir = tempDir();
+    // A non-ASCII folder: schtasks prints it back in the console code page.
+    const configDir = mkdtempSync(join(tempDir(), "José 東京-"));
     const options = { ...opts, configDir, systemRoot: process.env.SystemRoot! };
     const name = `whoburnedmore-test-${process.pid}-${Date.now()}`;
     const xmlPath = join(configDir, "task.xml");
