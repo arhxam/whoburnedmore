@@ -21,8 +21,20 @@ export const DateString = z
 // safety ceiling.
 export const MAX_TOKEN_COUNT = 100_000_000_000;
 export const MAX_ROLLUP_COUNT = 1_000_000_000;
+/**
+ * Ceiling for LIFETIME token totals (agentStats and per tool / per skill). These
+ * grow for as long as the account does, so they can't share the per-row ceiling:
+ * at 10B a day an account passes 100B in ten days, and its totals were then
+ * dropped as invalid. 10T still sums safely over the largest accepted arrays.
+ */
+export const MAX_LIFETIME_TOKEN_COUNT = 10_000_000_000_000;
 export const MAX_COST_USD = 100_000;
 const tokenCount = z.number().int().nonnegative().max(MAX_TOKEN_COUNT);
+const lifetimeTokenCount = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(MAX_LIFETIME_TOKEN_COUNT);
 const rollupCount = z.number().int().nonnegative().max(MAX_ROLLUP_COUNT);
 const costUSD = z.number().nonnegative().max(MAX_COST_USD);
 
@@ -161,7 +173,7 @@ export const ToolStat = z.object({
   /** How many of those calls returned an error/interrupt (tool reliability). Optional. */
   errors: rollupCount.optional(),
   /** Tokens burned on turns that used this tool (turn tokens split across its tool calls). Optional. */
-  tokens: tokenCount.optional(),
+  tokens: lifetimeTokenCount.optional(),
 });
 export type ToolStat = z.infer<typeof ToolStat>;
 
@@ -175,9 +187,9 @@ export const AgentStat = z.object({
   /** Assistant messages that ran inside a subagent sidechain. */
   subagentMessages: rollupCount,
   /** Tokens spent inside subagent sidechains. */
-  subagentTokens: tokenCount,
+  subagentTokens: lifetimeTokenCount,
   /** Total tokens observed across transcripts (denominator for the share). */
-  totalTokens: tokenCount,
+  totalTokens: lifetimeTokenCount,
   /**
    * Messages the human actually sent (their prompts) — non-sidechain user turns
    * carrying real text, NOT tool results or injected/meta turns. Denominator for
@@ -192,7 +204,7 @@ export const SkillStat = z.object({
   name: z.string().min(1).max(128),
   count: rollupCount,
   /** Tokens burned in records produced while this skill was active. Optional. */
-  tokens: tokenCount.optional(),
+  tokens: lifetimeTokenCount.optional(),
 });
 export type SkillStat = z.infer<typeof SkillStat>;
 
@@ -748,6 +760,11 @@ export interface SubmitResponse {
    * total can be lower than the client's. Present only when there is one.
    */
   frozenDates?: string[];
+  /**
+   * Days past the hard per-day ceiling. They were left out and every other day
+   * in the submit was stored. Present only when there is one.
+   */
+  rejectedDates?: string[];
   /** Set when a `board` code was supplied and the user joined it. */
   boardCode?: string;
   /** Full URL of the friends board, e.g. https://whoburnedmore.com/boards/<code>. */
@@ -1232,37 +1249,41 @@ export function friendlyModerationReason(
   const has = (...needles: string[]) => needles.some((n) => r.includes(n));
 
   if (r) {
-    // Cross-rollup / provenance mismatches — the most common suppression.
+    // A second account holding the same usage. Checked first: the raw reason also
+    // mentions the missing rollup.
+    if (has("copied usage", "another account reported first"))
+      return "Some of your days are identical to usage another account reported first. If both accounts are yours, tell us which one to keep. If not, explain in your appeal and we'll check.";
+    // Cross-rollup / provenance mismatches.
     if (has("cross-tool session rollup", "its own rollups", "possible inflation"))
-      return "Your daily totals didn't line up with your session history from the same runs. Re-sync with the latest CLI or run a verify so we can match them up.";
-    if (has("no rollups", "no request fingerprints", "carries no provenance", "no provenance", "must emit provenance"))
-      return "This submission didn't carry the usage details we use to confirm it's real. Run a verify from the machine where you actually use your AI tools and you'll be back on.";
+      return "Your daily totals didn't line up with your session history from the same runs. Tell us how you use your tools in your appeal and a reviewer will check.";
     if (has("sustained near-ceiling", "fabricated drip"))
-      return "You've logged many very large days but none have carried verifiable usage details yet. One verify (or a sync with the latest CLI) will confirm them.";
+      return "You've logged many very large days and we couldn't confirm them automatically. Tell us how you use your tools in your appeal and a reviewer will check.";
+    if (has("no rollups", "no request fingerprints", "carries no provenance", "no provenance", "must emit provenance"))
+      return "This submission didn't carry the usage details we use to confirm it automatically. Tell us how you use your tools in your appeal and a reviewer will check. If you use Claude Code, `verify` sends them more to go on.";
     // Volume / anomaly spikes.
     if (has("extreme high-volume", "anomalous spike", "prior peak", "typical day"))
-      return "One of your days was far larger than your usual pattern, so it's held off the board until you verify it. If it's real, a verify puts it back.";
+      return "One of your days was far larger than usual, so a reviewer will check it. Tell us in your appeal what you were running.";
     // Economic-floor / round-number / fabricated-cost.
     if (has("cost floor", "fabricated cost", "below any real model"))
       return "The cost reported for your tokens was below what any real model charges, so we couldn't accept it as-is. Re-sync with the latest CLI, which computes cost for you.";
     if (has("round-number", "suspiciously round"))
-      return "Your numbers landed on suspiciously round values, which real usage almost never does. A fresh sync or verify will clear it.";
+      return "Some of your numbers are exactly round, which real usage almost never is. If they came from your real logs, say so in your appeal and a reviewer will check.";
     // History rewrite.
     if (has("history rewrite", "retroactively inflated", "back-dated"))
-      return "A past day was re-stated much higher than we'd previously recorded. If that was a legitimate late-arriving sync, verify to confirm it.";
+      return "A past day was re-stated much higher than we'd previously recorded. If another machine synced late, say so in your appeal.";
     // Admin/manual action.
     if (has("admin", "manual"))
-      return "Your account was reviewed by our team. If you think this is a mistake, tell us below and we'll take another look.";
+      return "Your account was reviewed by our team. If you think this is a mistake, send an appeal and we'll take another look.";
   }
 
   // Fallback by state — never a bare, cause-less accusation.
   if (state.blocked)
-    return "Your account is blocked, so new usage isn't being accepted. If you think this is a mistake, make your case below and we'll review it.";
+    return "Your account is blocked, so new usage isn't being accepted. If you think this is a mistake, send an appeal and we'll review it.";
   if (state.suppressed)
-    return "We couldn't automatically confirm your recent numbers, so you're off the public board for now. The fastest way back is to run a verify from the command line.";
+    return "We couldn't automatically confirm your recent numbers, so you're off the public board for now. Tell us how you use your tools in your appeal and a reviewer will check.";
   if (state.flagged)
-    return "Your recent numbers are being reviewed. Running a verify now confirms them and keeps you on the board.";
-  return "Your account is under review. Run a verify from the command line to confirm your usage.";
+    return "Your recent numbers are being reviewed. You're still on the board and don't need to do anything.";
+  return "Your account is under review. You can add a note for the reviewer on the appeal page.";
 }
 
 export { ROOT_DOMAIN, normalizeHost, resolveTenant } from "./tenant.js";

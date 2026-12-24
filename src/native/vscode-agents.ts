@@ -26,13 +26,14 @@
  * with fixtures, and a thin filesystem wrapper (`collectVscodeAgent`) that reuses
  * the shared per-file cache for incremental reads.
  */
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import type { DailyUsageEntry } from "../shared.js";
 import { estimateCostUSD } from "../pricing.js";
 import type { NativeCollectResult } from "./claude.js";
-import { nativeCachePath, readFilesWithCache } from "./file-cache.js";
+import { MAX_NATIVE_FILE_BYTES, nativeCachePath, readFilesWithCache } from "./file-cache.js";
+import { readJsonArrayStream } from "./json-array-stream.js";
 import { readBudgetMs } from "./read-budget.js";
 import { localUsageDate } from "./usage-date.js";
 
@@ -271,6 +272,44 @@ async function listTaskFiles(
   return files;
 }
 
+/**
+ * The last day an oversized task that could not be read was written on, or null
+ * when there is none. That day and earlier ones may be missing its usage; later
+ * days can't be, so they are still sent and the tool never drops out for good.
+ */
+async function lastDayAtRisk(skipped: string[], maxFileBytes: number): Promise<string | null> {
+  let last: string | null = null;
+  for (const path of skipped) {
+    const s = await stat(path).catch(() => null);
+    if (!s || s.size <= maxFileBytes) continue;
+    const date = localUsageDate(s.mtimeMs);
+    if (date && (last === null || date > last)) last = date;
+  }
+  return last;
+}
+
+/** The same rows as `parseVscodeAgentMessages`, one message at a time. */
+async function streamTaskFile(
+  tool: string,
+  path: string,
+  deadline: number,
+  now: () => number,
+): Promise<{ ok: true; items: CachedRow[] } | { ok: false; reason: string }> {
+  const usage: unknown[] = [];
+  const read = await readJsonArrayStream(
+    path,
+    (json) => {
+      const message = JSON.parse(json) as Record<string, unknown>;
+      if (typeof message.say !== "string" || !USAGE_ROWS.has(message.say)) return;
+      usage.push(message);
+    },
+    { deadline, now },
+  );
+  return read.ok
+    ? { ok: true, items: aggregateVscodeAgentEntries(tool, usage).map(entryToRow) }
+    : read;
+}
+
 /** Bump when the parse/aggregate semantics change — invalidates the per-file cache. */
 export const VSCODE_CACHE_VERSION = 3;
 
@@ -298,6 +337,7 @@ export interface CollectVscodeAgentOpts {
   budgetMs?: number;
   now?: () => number;
   cachePath?: string;
+  maxFileBytes?: number;
 }
 
 /**
@@ -322,6 +362,11 @@ export async function collectVscodeAgent(
     cachePath: opts.cachePath ?? nativeCachePath(`vscode-${opts.tool}`, env),
     version: VSCODE_CACHE_VERSION,
     parseFile: (content) => parseVscodeAgentMessages(opts.tool, content).map(entryToRow),
+    // A very long task outgrows the whole-file cap. Leaving it out would send
+    // the days it touches too low, and the server would store them that way.
+    streamFile: (path, deadline) => streamTaskFile(opts.tool, path, deadline, now),
+    streamOversizedOnly: true,
+    ...(opts.maxFileBytes === undefined ? {} : { maxFileBytes: opts.maxFileBytes }),
     deadline: now() + (opts.budgetMs ?? readBudgetMs(env)),
     now,
   });
@@ -356,8 +401,12 @@ export async function collectVscodeAgent(
       b.requestCount += r[7];
     }
   }
+  const atRisk = res.skipped
+    ? await lastDayAtRisk(res.skipped, opts.maxFileBytes ?? MAX_NATIVE_FILE_BYTES)
+    : null;
   return {
-    entries: bucketsToEntries(opts.tool, byKey.values()),
+    entries: bucketsToEntries(opts.tool, byKey.values())
+      .filter((e) => atRisk === null || e.date > atRisk),
     found: true,
     filesScanned: res.filesRead,
     // A task file skipped for size or permissions leaves this scan partial:

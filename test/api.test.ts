@@ -5,6 +5,7 @@ import {
   bindDeviceKey,
   isOpenableUrl,
   isTrustedWebUrl,
+  parseRetryAfter,
   redeemServerInstall,
   refreshCliToken,
   removeUsage,
@@ -341,6 +342,7 @@ describe("network resilience", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   const payload = { cliVersion: "0.3.0", entries: [] };
+  const noWait = { sleep: async () => {} };
 
   it("does not crash on a non-JSON 502 (Azure cold start / gateway)", async () => {
     vi.stubGlobal(
@@ -351,7 +353,7 @@ describe("network resilience", () => {
       ),
     );
     // Must throw a clean message, not a raw JSON 'Unexpected token <' parse error.
-    await expect(submit("cli-jwt", payload)).rejects.toThrow(
+    await expect(submit("cli-jwt", payload, noWait)).rejects.toThrow(
       /temporarily unavailable/,
     );
   });
@@ -363,7 +365,7 @@ describe("network resilience", () => {
         throw new TypeError("fetch failed");
       }),
     );
-    await expect(submit("cli-jwt", payload)).rejects.toThrow(
+    await expect(submit("cli-jwt", payload, noWait)).rejects.toThrow(
       /couldn't reach the leaderboard server/,
     );
   });
@@ -379,7 +381,73 @@ describe("network resilience", () => {
           }),
       ),
     );
-    await expect(submit("cli-jwt", payload)).rejects.toThrow(/too large/);
+    await expect(submit("cli-jwt", payload, noWait)).rejects.toThrow(/too large/);
+  });
+
+  const reply = (status: number, body: unknown = { ok: true }, headers = {}) =>
+    new Response(JSON.stringify(body), { status, headers });
+  const answers = (...list: Array<Response | Error>) => {
+    const fetchMock = vi.fn(async (..._args: unknown[]) => {
+      const next = list.shift()!;
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  };
+
+  it("retries a submit that got no answer, a 5xx or a 429, honouring Retry-After", async () => {
+    const fetchMock = answers(new TypeError("fetch failed"), reply(429, { error: "slow down" }, { "retry-after": "20" }), reply(200, { ok: true, upserted: 1 }));
+    const sleep = vi.fn(async (_ms: number) => {});
+    await expect(submit("cli-jwt", payload, { sleep })).resolves.toMatchObject({ upserted: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([2_000, 20_000]);
+  });
+
+  it("does not wait for a Retry-After longer than the run allows", async () => {
+    const fetchMock = answers(reply(429, { error: "slow down" }, { "retry-after": "3600" }));
+    const sleep = vi.fn(async () => {});
+    await expect(submit("cli-jwt", payload, { sleep })).rejects.toMatchObject({ status: 429, message: "slow down" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("stops at the total time budget when every attempt hangs", async () => {
+    let clock = 0;
+    const timeouts: number[] = [];
+    const real = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => (timeouts.push(ms), real(ms)));
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      clock += timeouts.at(-1)!;
+      throw new DOMException("timed out", "TimeoutError");
+    }));
+    try {
+      await expect(submit("cli-jwt", payload, {
+        now: () => clock, sleep: async (ms) => { clock += ms; }, totalMs: 60_000,
+      })).rejects.toThrow(/took too long to answer/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(timeouts).toEqual([30_000, 28_000]);
+    expect(clock).toBeLessThanOrEqual(60_000);
+  });
+
+  it("never retries a request the server refused", async () => {
+    for (const status of [400, 403, 413]) {
+      const fetchMock = answers(reply(status, { error: "no" }));
+      await expect(submit("cli-jwt", payload, noWait)).rejects.toMatchObject({ status });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+    const fetchMock = answers(reply(401, { error: "expired" }));
+    await expect(submit("cli-jwt", payload, noWait)).rejects.toBeInstanceOf(UnauthorizedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads Retry-After as seconds or a date", () => {
+    expect(parseRetryAfter("7")).toBe(7_000);
+    expect(parseRetryAfter("Thu, 24 Dec 2026 10:00:10 GMT", Date.parse("2026-12-24T10:00:00Z"))).toBe(10_000);
+    expect(parseRetryAfter("soon")).toBeUndefined();
+    expect(parseRetryAfter(null)).toBeUndefined();
   });
 });
 

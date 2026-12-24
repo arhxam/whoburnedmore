@@ -30,7 +30,11 @@ import {
 } from "./native/claude.js";
 import { collectCodexNative } from "./native/codex.js";
 import { collectDevinNative, DEVIN_TOOL } from "./native/devin.js";
-import { NATIVE_READ_BUDGET_MS, readBudgetMs } from "./native/read-budget.js";
+import {
+  MAX_BACKGROUND_READ_BUDGET_MS,
+  NATIVE_READ_BUDGET_MS,
+  readBudgetMs,
+} from "./native/read-budget.js";
 import { plausibleUsageDate } from "./native/usage-date.js";
 import { collectVscodeAgent, VSCODE_AGENTS } from "./native/vscode-agents.js";
 import { collectTokscaleExtras } from "./tokscale.js";
@@ -83,6 +87,14 @@ export const CCUSAGE_TIMEOUT_MS = 25_000;
  * budget (see read-budget.ts) passes that instead.
  */
 export const CCUSAGE_FALLBACK_TIMEOUT_MS = NATIVE_READ_BUDGET_MS;
+
+/**
+ * Least time for the Codex pass. Unlike the native readers it keeps no cache
+ * between runs: ccusage re-reads the whole session archive every time, so a
+ * history that doesn't fit once never fits, and Codex dropped out of every
+ * background sync of a big enough machine. It normally ends in seconds.
+ */
+export const CODEX_READ_TIMEOUT_MS = MAX_BACKGROUND_READ_BUDGET_MS;
 
 /**
  * `session` and `blocks` are NOT per-source: each re-reads EVERY agent's
@@ -566,6 +578,16 @@ export interface CollectResult {
   /** Set when Claude Code usage is MISSING from `entries` because its transcripts
    *  could not all be read this run (shown locally, never submitted). */
   incompleteClaude?: IncompleteRead;
+  /** Set when Codex usage is MISSING from `entries` although this machine has
+   *  Codex sessions, because ccusage could not read them (shown locally only). */
+  incompleteCodex?: IncompleteCodexRead;
+  /** The `ccusage blocks` pass failed: `blocks` lacks it, which isn't "none". */
+  blocksUnavailable?: boolean;
+}
+
+export interface IncompleteCodexRead {
+  /** Out of time, rather than failed. */
+  timedOut: boolean;
 }
 
 export function codexReplayTombstoneDates(
@@ -861,7 +883,7 @@ async function runCcusageOnce(
   env?: NodeJS.ProcessEnv,
   timeoutMs: number = CCUSAGE_TIMEOUT_MS,
   maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
-): Promise<{ json: unknown | null; transient: boolean }> {
+): Promise<{ json: unknown | null; transient: boolean; timedOut?: boolean }> {
   try {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: "utf8",
@@ -881,7 +903,11 @@ async function runCcusageOnce(
       return { json: null, transient: false };
     }
   } catch (err) {
-    return { json: null, transient: isRetryableCcusageFailure(err) };
+    return {
+      json: null,
+      transient: isRetryableCcusageFailure(err),
+      timedOut: (err as { killed?: boolean } | null)?.killed === true,
+    };
   }
 }
 
@@ -892,11 +918,27 @@ async function runCcusage(
   timeoutMs: number = CCUSAGE_TIMEOUT_MS,
   maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
 ): Promise<unknown | null> {
-  const first = await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer);
-  if (first.json !== null || !first.transient) return first.json;
-  // One retry on a transient failure so a flaky source stays in the report
-  // run-to-run (data consistency) rather than dropping out intermittently.
-  return (await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer)).json;
+  return (await readCcusage(cmd, args, env, timeoutMs, maxBuffer)).json;
+}
+
+/** `runCcusage` that also says whether a failed read ran out of time. */
+async function readCcusage(
+  cmd: string,
+  args: string[],
+  env?: NodeJS.ProcessEnv,
+  timeoutMs: number = CCUSAGE_TIMEOUT_MS,
+  maxBuffer: number = CCUSAGE_MAX_BUFFER_BYTES,
+): Promise<{ json: unknown | null; timedOut: boolean }> {
+  const startedAt = Date.now();
+  let read = await runCcusageOnce(cmd, args, env, timeoutMs, maxBuffer);
+  if (read.json === null && read.transient) {
+    // One retry on a transient failure so a flaky source stays in the report
+    // run-to-run (data consistency) rather than dropping out intermittently. It
+    // gets what is left of a long timeout, so a run still ends on schedule.
+    const left = Math.max(CCUSAGE_TIMEOUT_MS, timeoutMs - (Date.now() - startedAt));
+    read = await runCcusageOnce(cmd, args, env, Math.min(timeoutMs, left), maxBuffer);
+  }
+  return { json: read.json, timedOut: read.timedOut === true };
 }
 
 /**
@@ -1247,6 +1289,7 @@ export async function collectAll(
     tick();
     return [] as SessionEntry[];
   });
+  let blocksUnavailable = false;
   const blockTask = runCcusage(
     cmd,
     [...prefixArgs, "blocks", "--json", "--offline"],
@@ -1254,6 +1297,7 @@ export async function collectAll(
     CCUSAGE_AGGREGATE_TIMEOUT_MS,
   ).then((json) => {
     tick();
+    blocksUnavailable = json === null;
     return json ? mapCcusageBlocks(json) : [];
   });
   // Cursor isn't a ccusage source — pull it from the local Cursor session +
@@ -1369,15 +1413,22 @@ export async function collectAll(
   // budget keeps a heavy corpus from silently disappearing from the payload.
   const fallbacks = new Map<string, DailyUsageEntry[]>();
   let codexReplayReadSucceeded = false;
+  let incompleteCodex: IncompleteCodexRead | undefined;
   for (const source of ccusageFallbackSources(native)) {
-    const json = await runCcusage(
+    const { json, timedOut } = await readCcusage(
       cmd,
       [...prefixArgs, source, "daily", "--json", "--offline"],
       // For Claude, force ccusage to scan both config roots (dual-dir hardening).
       source === "claude" ? ccusageClaudeEnv() : undefined,
-      Math.max(CCUSAGE_FALLBACK_TIMEOUT_MS, budgetMs),
+      Math.max(source === "codex" ? CODEX_READ_TIMEOUT_MS : CCUSAGE_FALLBACK_TIMEOUT_MS, budgetMs),
     );
-    if (source === "codex") codexReplayReadSucceeded = json !== null;
+    if (source === "codex") {
+      codexReplayReadSucceeded = json !== null;
+      // Only a gap if there is something to read. A missing ccusage build has
+      // its own notice (ccusageProblem).
+      const hasSessions = nativeCodex.found || nativeCodex.timedOut === true;
+      if (json === null && hasSessions && ccusageProblem() === null) incompleteCodex = { timedOut };
+    }
     fallbacks.set(source, json ? mapCcusageDaily(source, json) : []);
   }
   const codexReplayEntries = fallbacks.get("codex") ?? [];
@@ -1524,5 +1575,7 @@ export async function collectAll(
     ...(nativeClaude.incomplete && !fallbacks.get("claude")?.length
       ? { incompleteClaude: nativeClaude.incomplete }
       : {}),
+    ...(incompleteCodex ? { incompleteCodex } : {}),
+    ...(blocksUnavailable ? { blocksUnavailable } : {}),
   };
 }

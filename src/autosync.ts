@@ -114,7 +114,37 @@ const FORWARDED_ENV_VARS = [
   "WHOBURNEDMORE_WEB", // dashboard URL shown to the user
   "XDG_CONFIG_HOME", // base for the default config dir
   "CLAUDE_CONFIG_DIR", // a primary usage-collection source
+  "CODEX_HOME", // the same for Codex
   "DEVIN_SESSIONS_DIR", // Devin's data root override (native/devin.ts)
+  // Where the other agents keep their data, as read by ccusage or by us. Without
+  // these a relocated agent was counted in the foreground and never again.
+  "XDG_DATA_HOME",
+  "AMP_DATA_DIR",
+  "ANTIGRAVITY_DATA_DIR",
+  "CODEBUFF_DATA_DIR",
+  "COPILOT_HOME",
+  "DROID_SESSIONS_DIR",
+  "DSH_HOME",
+  "GEMINI_DATA_DIR",
+  "GOOSE_PATH_ROOT",
+  "GROK_HOME",
+  "HERMES_HOME",
+  "KILO_DATA_DIR",
+  "KIMI_DATA_DIR",
+  "OPENCLAW_DIR",
+  "OPENCODE_DATA_DIR",
+  "PI_AGENT_DIR",
+  "QWEN_DATA_DIR",
+  "ZCODE_HOME",
+  "AMP_BIN",
+  "WHOBURNEDMORE_AMP", // opt-out of the Amp reader
+  // Which Capy member to count, and where its key file is. The keys themselves
+  // (CAPY_API_KEY, AMP_API_KEY) are left out on purpose: a crontab or plist is
+  // no place for a secret.
+  "CAPY_API_KEY_FILE",
+  "CAPY_API_URL",
+  "CAPY_USER_ID",
+  "CAPY_USER_EMAIL",
   "WHOBURNEDMORE_READ_BUDGET_MS", // read budget for big histories (native/read-budget.ts)
   "WHOBURNEDMORE_VERSION_CHECK_OFFLINE", // opt-out of the daily npm version check
   // Usage is bucketed by local calendar day and the native parse caches record

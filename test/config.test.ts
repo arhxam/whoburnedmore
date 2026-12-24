@@ -109,6 +109,15 @@ describe("config", () => {
     expect(loadConfig(dir)).toEqual({ anonKey: "a".repeat(64) });
   });
 
+  it("recordSync remembers which agents were left out until a sync has them all", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wbm-"));
+    recordSync(dir, 1, ["Codex"]);
+    recordSync(dir, 2);
+    expect(loadConfig(dir)).toMatchObject({ lastSyncAt: 2, lastSyncMissing: ["Codex"] });
+    recordSync(dir, 3, []);
+    expect(loadConfig(dir)).toEqual({ lastSyncAt: 3 });
+  });
+
   it("recordSync stamps lastSyncAt while preserving the anon key", () => {
     const dir = mkdtempSync(join(tmpdir(), "wbm-test-"));
     saveConfig(dir, { anonKey: "k".repeat(64) });

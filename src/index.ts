@@ -27,6 +27,7 @@ import {
   webBase,
   isTrustedWebUrl,
   RateLimitedError,
+  SubmitRejectedError,
   redeemServerInstall,
   verifyUsage,
   UnauthorizedError,
@@ -72,13 +73,17 @@ import {
 } from "./version-check.js";
 import { renderDashboardHtml, writeLocalDashboard } from "./local-dashboard.js";
 import {
+  dayStatusLines,
   incompleteClaudeLines,
   incompleteClaudeLogLine,
+  incompleteCodexLines,
+  incompleteCodexLogLine,
   scopeWarningLines,
   sanitizeServerText,
   signedInNextStepLines,
   syncSummaryLine,
 } from "./output.js";
+import { capPayloadBytes } from "./payload-cap.js";
 import { startProgress } from "./progress.js";
 import { publishLocal } from "./publish.js";
 
@@ -212,17 +217,34 @@ async function run(flags: Flags): Promise<void> {
       pc.dim("    Their usage isn't counted until you fix the file's owner or permissions (often left by `sudo claude`)."),
     );
   }
-  // Claude rows withheld because its transcripts aren't all read yet. Always say
-  // so (background runs log it), but keep exit code 0: the other tools' usage is
-  // still sent, and a failing exit would mark every scheduled run as broken.
-  const { incompleteClaude } = collected;
-  const warnIncompleteClaude = () => {
-    if (!incompleteClaude) return;
-    console.log();
-    for (const line of incompleteClaudeLines(incompleteClaude)) console.log(pc.yellow(line));
+  // Claude or Codex rows withheld because their history couldn't be read in full.
+  // Always say so (background runs log it), but keep exit code 0: the other
+  // tools' usage is still sent, and a failing exit would mark every scheduled
+  // run as broken.
+  const { incompleteClaude, incompleteCodex } = collected;
+  const missingAgents = [
+    ...(incompleteClaude ? ["Claude Code"] : []),
+    ...(incompleteCodex ? ["Codex"] : []),
+  ];
+  const warnIncomplete = () => {
+    for (const lines of [
+      incompleteClaude && incompleteClaudeLines(incompleteClaude),
+      incompleteCodex && incompleteCodexLines(incompleteCodex),
+    ]) {
+      if (!lines) continue;
+      console.log();
+      for (const line of lines) console.log(pc.yellow(line));
+    }
   };
-  if (incompleteClaude && flags.quiet) console.log(incompleteClaudeLogLine(incompleteClaude));
-  else if (!flags.dryRun) warnIncompleteClaude();
+  if (flags.quiet) {
+    if (incompleteClaude) console.log(incompleteClaudeLogLine(incompleteClaude));
+    if (incompleteCodex) console.log(incompleteCodexLogLine(incompleteCodex));
+  } else if (!flags.dryRun) {
+    warnIncomplete();
+    if (collected.blocksUnavailable) {
+      console.log(pc.dim("  Peak hours weren't updated: `ccusage blocks` didn't finish. Your totals are not affected."));
+    }
+  }
   const ccusageMissing = flags.quiet ? null : ccusageProblem();
   if (ccusageMissing) {
     const [warning, ...details] = ccusageNoticeLines(ccusageMissing);
@@ -239,9 +261,16 @@ async function run(flags: Flags): Promise<void> {
     agent,
     attributionComplete,
   } = collected;
-  if (entries.length === 0 && incompleteClaude) {
-    if (flags.dryRun) warnIncompleteClaude();
-    return; // not "no usage found": it was found, but isn't readable in full yet
+  if (entries.length === 0 && missingAgents.length > 0) {
+    // Not "no usage found": it was found, but isn't readable in full yet.
+    if (flags.dryRun) warnIncomplete();
+    // Finish the setup this run would have done anyway. Otherwise a history too
+    // big for one read left a new user with no sign-in and no background sync,
+    // so nothing ever came back to finish it.
+    else if (!flags.quiet && !flags.local && !flags.noSubmit && process.stdout.isTTY) {
+      if (await requireSignedIn("")) afterSubmitChores(flags);
+    }
+    return;
   }
   if (entries.length === 0) {
     console.log();
@@ -256,7 +285,7 @@ async function run(flags: Flags): Promise<void> {
     return;
   }
 
-  const payload: SubmitPayload = { cliVersion: VERSION, entries };
+  let payload: SubmitPayload = { cliVersion: VERSION, entries };
   if (codexReplayTombstoneDates.length > 0)
     payload.codexReplayTombstoneDates = codexReplayTombstoneDates;
   if (codexReplayPriorScopes.length > 0)
@@ -280,6 +309,7 @@ async function run(flags: Flags): Promise<void> {
   if (attributionComplete && (tools.length > 0 || skills.length > 0))
     payload.attributionComplete = true;
   applyScope(payload, flags);
+  payload = capPayloadBytes(payload);
 
   if (flags.dryRun) {
     console.log(pc.dim("\n  --dry-run: this exact payload would be sent, nothing else:\n"));
@@ -289,7 +319,7 @@ async function run(flags: Flags): Promise<void> {
       // creates one, binds it to your account, and adds its hash to the payload.
       console.log(pc.dim("\n  (A first real run also binds this machine to your account and adds a deviceKeyHash.)"));
     }
-    warnIncompleteClaude(); // after the payload, which can be thousands of lines
+    warnIncomplete(); // after the payload, which can be thousands of lines
     return;
   }
 
@@ -318,7 +348,7 @@ async function run(flags: Flags): Promise<void> {
           const result = await submitWithAuthRecovery(token, p, true);
           if (!result) return null;
           try {
-            recordSync();
+            recordSync(undefined, undefined, missingAgents);
           } catch {
             /* best-effort */
           }
@@ -352,7 +382,7 @@ async function run(flags: Flags): Promise<void> {
   const canSignIn = !flags.quiet && Boolean(process.stdout.isTTY);
 
   if (cfg?.cliToken) {
-    await submitSignedIn(cfg.cliToken, payload, flags, canSignIn);
+    await submitSignedIn(cfg.cliToken, payload, flags, canSignIn, missingAgents);
     return;
   }
 
@@ -365,11 +395,11 @@ async function run(flags: Flags): Promise<void> {
   const healed = cfg?.refreshToken ? await refreshCliToken(cfg.refreshToken) : null;
   if (healed) {
     saveAuth(undefined, { cliToken: healed.token, handle: healed.handle });
-    await submitSignedIn(healed.token, payload, flags, canSignIn);
+    await submitSignedIn(healed.token, payload, flags, canSignIn, missingAgents);
   } else if (canSignIn) {
     const auth = await ensureSignedIn();
     if (!auth) return; // sign-in aborted/timed out — nothing submitted
-    await submitSignedIn(auth.token, payload, flags, canSignIn);
+    await submitSignedIn(auth.token, payload, flags, canSignIn, missingAgents);
   } else if (!flags.quiet) {
     // Foreground but no usable terminal (CI/piped) and no signed-in token — we
     // can't run the browser sign-in here. The anonymous / device-key submit path
@@ -512,12 +542,21 @@ async function submitSignedIn(
   payload: SubmitPayload,
   flags: Flags,
   interactive: boolean,
+  missingAgents: string[],
 ): Promise<void> {
-  const result = await submitWithAuthRecovery(token, payload, interactive);
+  let result: SubmitResponse | null;
+  try {
+    result = await submitWithAuthRecovery(token, payload, interactive);
+  } catch (err) {
+    // The background job is what will send this later, so a server that is down
+    // right now must not leave it uninstalled. Not for a blocked account (403).
+    if (!(err instanceof SubmitRejectedError && err.status === 403)) afterSubmitChores(flags);
+    throw err;
+  }
   if (!result) return;
 
   try {
-    recordSync();
+    recordSync(undefined, undefined, missingAgents);
   } catch {
     /* best-effort — never fail a submit over a freshness stamp */
   }
@@ -539,45 +578,30 @@ async function submitSignedIn(
       console.log();
       console.log(
         pc.yellow(
-          "  ⚠ You're currently OFF the leaderboard — we couldn't verify these numbers.",
+          "  ⚠ You're off the public leaderboard while your numbers are being checked. Your usage is still saved.",
         ),
       );
-      console.log(
-        pc.dim(
-          "  Verify your usage to get back on — this sends a detailed per-request breakdown (timestamps + token counts, never your prompts or code).",
-        ),
-      );
-      // Verifying uploads a per-request breakdown, so Enter must not opt in.
-      if (process.stdin.isTTY && (await confirm("  Verify now?", false))) {
-        await runVerify({ alreadyConfirmed: true });
-        afterSubmitChores(flags);
-        return;
+      console.log(pc.dim("  Tell us about it at whoburnedmore.com/appeal; a person looks at every appeal."));
+      // `verify` reads Claude Code logs only, so don't send anyone else there.
+      if (payload.entries.some((e) => e.tool === "claude")) {
+        console.log(
+          pc.dim(
+            "  You can also send a per-request breakdown as evidence for the reviewer (timestamps + token counts, never your prompts or code).",
+          ),
+        );
+        // It uploads a per-request breakdown, so Enter must not opt in.
+        if (process.stdin.isTTY && (await confirm("  Send it now?", false))) {
+          await runVerify({ alreadyConfirmed: true });
+          afterSubmitChores(flags);
+          return;
+        }
+        console.log(pc.dim("  Run `npx whoburnedmore verify` anytime to send it."));
       }
-      console.log(
-        pc.dim(
-          "  Run `npx whoburnedmore verify` anytime, or appeal at whoburnedmore.com/appeal.",
-        ),
-      );
     }
-    // Name any days the anomaly screen pulled off the board on this run. The rows
-    // are kept (recoverable) — this makes the removal visible instead of silent,
-    // so a genuine breakout day the two-key rule caught can be contested.
-    if (result.quarantinedDates && result.quarantinedDates.length > 0) {
-      const days = result.quarantinedDates
-        .map((d) => sanitizeServerText(d))
-        .join(", ");
-      console.log();
-      console.log(
-        pc.yellow(
-          `  ⚠ These day(s) were held off the leaderboard as an anomaly: ${days}`,
-        ),
-      );
-      console.log(
-        pc.dim(
-          "  Your data is kept, not deleted. Run `npx whoburnedmore verify` to get back on the board, or appeal at whoburnedmore.com/appeal to have these days reviewed and restored.",
-        ),
-      );
-    }
+    // Name the days that don't count in full right now, so it is never silent.
+    const dayLines = dayStatusLines(result);
+    if (dayLines.length > 0) console.log();
+    for (const { tone, text } of dayLines) console.log(tone === "notice" ? pc.yellow(text) : pc.dim(text));
     if (isTrustedWebUrl(baseUrl)) {
       if (openBrowser(baseUrl)) {
         console.log(pc.dim("  Opening your dashboard in your browser…"));
@@ -723,12 +747,18 @@ async function linkServerInstall(token: string | undefined): Promise<void> {
     console.log(pc.dim(`  Merged ${linked.mergedDays} existing usage day${linked.mergedDays === 1 ? "" : "s"} from this machine.`));
   }
 
-  await run({
-    dryRun: false,
-    noSubmit: false,
-    local: false,
-    quiet: true,
-  });
+  // A failed first sync must not skip the scheduler: it is what tries again.
+  let firstSyncError: unknown;
+  try {
+    await run({
+      dryRun: false,
+      noSubmit: false,
+      local: false,
+      quiet: true,
+    });
+  } catch (err) {
+    firstSyncError = err ?? new Error("the first sync failed");
+  }
 
   try {
     // Linking a server is an explicit request for background sync.
@@ -746,6 +776,7 @@ async function linkServerInstall(token: string | undefined): Promise<void> {
   }
 
   console.log(`  Profile: ${sanitizeServerText(linked.profileUrl)}`);
+  if (firstSyncError) throw firstSyncError;
 }
 
 /** Sleep for `ms`, resolving early if `signal` aborts (prompt SIGTERM exit). */
@@ -824,7 +855,7 @@ async function runDaemon(scope: Pick<Flags, "board" | "org" | "orgCode"> = {}): 
 }
 
 /**
- * Re-verify a delisted account (`whoburnedmore verify`). Reads the local
+ * Send evidence for a delisted account (`whoburnedmore verify`). Reads the local
  * per-request skeleton (timestamps + token counts, NEVER content), uploads it to
  * the authenticated /v1/verify endpoint, and reports the forensic result for
  * operator review. Local logs are unsigned, so this evidence never auto-relists
@@ -833,10 +864,10 @@ async function runDaemon(scope: Pick<Flags, "board" | "org" | "orgCode"> = {}): 
 async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<void> {
   printBanner();
   console.log();
-  console.log(pc.bold("  Verify your usage to get back on the leaderboard."));
+  console.log(pc.bold("  Send evidence of your usage to a reviewer."));
   console.log(
     pc.dim(
-      "  This sends a DETAILED per-request breakdown — timestamps and token counts, still never your prompts, code, or file names — so we can confirm your usage is real. It's deleted after review.",
+      "  This sends a DETAILED per-request breakdown — timestamps and token counts, still never your prompts, code, or file names — for a person to check. Only the result of the check is stored. It doesn't change your leaderboard status by itself. It reads Claude Code logs only: for other tools, write to us at whoburnedmore.com/appeal.",
     ),
   );
 
@@ -846,9 +877,9 @@ async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<voi
   if (!auth) return;
 
   // Uploading a per-request breakdown is a publish step, so Enter means no.
-  // Skip the question when the user just answered "Verify now?" with yes.
+  // Skip the question when the user just answered "Send it now?" with yes.
   if (process.stdin.isTTY && !opts.alreadyConfirmed) {
-    const ok = await confirmDefaultNo("\n  Send this breakdown to verify your usage?");
+    const ok = await confirmDefaultNo("\n  Send this breakdown to a reviewer?");
     if (!ok) {
       console.log(pc.dim("  Cancelled — nothing was sent."));
       return;
@@ -859,7 +890,7 @@ async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<voi
   // `verify` is an interactive, user-initiated command, so it gets a longer read
   // budget than background collection: heavy users are exactly the ones most
   // likely to need verification.
-  const { requests, found, timedOut, failureReason } = await collectClaudeRequests(process.env, {
+  const { requests, found, timedOut, sampled, failureReason } = await collectClaudeRequests(process.env, {
     budgetMs: VERIFY_READ_BUDGET_MS,
   });
   if (failureReason) {
@@ -892,22 +923,22 @@ async function runVerify(opts: { alreadyConfirmed?: boolean } = {}): Promise<voi
     );
     console.log(
       pc.dim(
-        "  Run this on the machine where you actually use Claude Code, or file a written appeal at whoburnedmore.com/appeal.",
+        "  If you use Codex or another tool, write to us at whoburnedmore.com/appeal instead. If you use Claude Code on another machine, run this there.",
       ),
     );
     return;
   }
 
-  // Bound the upload to the most-recent requests. A wall-clock timeout also
-  // means the corpus is partial even when fewer than the numeric cap were read.
+  // The upload is bounded; a bigger history is sampled with every day in it. A
+  // timeout means the corpus is partial even below that bound.
   const { records, truncated } = prepareVerifyUpload(
     requests,
-    timedOut === true,
+    timedOut === true || sampled === true,
   );
 
   console.log(
     pc.dim(
-      `  Sending ${records.length} request records for analysis${truncated ? " (most recent, sampled)" : ""}…`,
+      `  Sending ${records.length} request records for analysis${truncated ? " (a sample from every day)" : ""}…`,
     ),
   );
   const body = {

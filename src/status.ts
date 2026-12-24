@@ -21,6 +21,8 @@ export interface StatusInput {
   drift: DriftState;
   intervalMinutes: number;
   lastSyncAt: number | null;
+  /** Agents the last sync could not read, and so left out. */
+  lastSyncMissing?: string[];
   now: number;
   nodePath: string;
   /** Stable (survives `brew upgrade node`) vs a version-pinned Cellar path. */
@@ -96,6 +98,10 @@ export function buildStatusReport(s: StatusInput): string[] {
       lines.push(
         `  ⚠ STALE: last sync was over ${syncIntervalLabel(s.intervalMinutes * 2)} ago — your dashboard may be behind. Run \`npx whoburnedmore\`.`,
       );
+    } else if (s.lastSyncMissing?.length) {
+      lines.push(
+        `  ⚠ The last sync left out ${s.lastSyncMissing.join(" and ")}: the local history could not be read in time. Run \`npx whoburnedmore\`, which allows more time.`,
+      );
     } else {
       lines.push("  ✓ Fresh — your dashboard is up to date.");
     }
@@ -123,6 +129,7 @@ export function agentStatusReport(now: number = Date.now()): string[] {
     drift: autoSyncDrift(),
     intervalMinutes: SYNC_INTERVAL_MINUTES,
     lastSyncAt: typeof cfg?.lastSyncAt === "number" ? cfg.lastSyncAt : null,
+    lastSyncMissing: cfg?.lastSyncMissing,
     now,
     nodePath,
     nodePathStable: !nodePath.includes("/Cellar/"),

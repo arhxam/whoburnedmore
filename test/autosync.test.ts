@@ -146,10 +146,20 @@ describe("syncEnv (identity/endpoint env propagation)", () => {
         WHOBURNEDMORE_API: "https://api.example.com",
         CLAUDE_CONFIG_DIR: "/home/u/.claude-alt",
         DEVIN_SESSIONS_DIR: "/net/devin",
+        CODEX_HOME: "/net/codex",
+        HERMES_HOME: "/net/hermes",
+        CAPY_API_KEY_FILE: "/home/u/.capy",
+        CAPY_API_KEY: "secret",
+        AMP_API_KEY: "secret",
       },
     });
     const map = Object.fromEntries(pairs);
     expect(map.DEVIN_SESSIONS_DIR).toBe("/net/devin");
+    expect(map.CODEX_HOME).toBe("/net/codex");
+    expect(map.HERMES_HOME).toBe("/net/hermes");
+    expect(map.CAPY_API_KEY_FILE).toBe("/home/u/.capy");
+    // Keys never go into a crontab, unit file or plist.
+    expect(pairs.some(([, value]) => value === "secret")).toBe(false);
     expect(map.WHOBURNEDMORE_CONFIG_DIR).toBe("/home/u/.wbm");
     expect(map.WHOBURNEDMORE_API).toBe("https://api.example.com");
     expect(map.CLAUDE_CONFIG_DIR).toBe("/home/u/.claude-alt");
