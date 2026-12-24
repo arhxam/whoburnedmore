@@ -256,6 +256,8 @@ export interface RunTokscaleGraphOpts {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   now?: number;
+  /** Kills the child when aborted (the Mac app quitting mid-read). */
+  signal?: AbortSignal;
 }
 
 /** One `tokscale graph --offline -c <clients>` pass, mapped to daily entries. */
@@ -282,6 +284,7 @@ export async function runTokscaleGraph(
         maxBuffer: TOKSCALE_MAX_BUFFER_BYTES,
         timeout: opts.timeoutMs ?? TOKSCALE_TIMEOUT_MS,
         env: tokscaleEnv(opts.env),
+        signal: opts.signal,
       },
     );
     let json: unknown;

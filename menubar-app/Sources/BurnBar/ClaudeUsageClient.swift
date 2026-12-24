@@ -7,15 +7,16 @@ import os
 /// Token handling rules (see spec):
 ///  - The token lives in memory for the duration of one request only.
 ///  - We NEVER refresh the CLI-owned OAuth token (rotation would break `claude` login).
-///    Expired token → `.stale`, and we re-read the Keychain on the next poll.
+///    Expired token → a problem, and we re-read the Keychain on the next poll.
 ///  - Keychain is read by spawning /usr/bin/security, which is typically already in
 ///    the item's ACL (no per-app prompt storm — the CodexBar failure mode). Fallback
 ///    is a direct SecItem read, which may show ONE system prompt ("Always Allow").
 ///  - On 429 we honor Retry-After (default 5 min) before polling again.
-enum ClaudeUsageState: Equatable {
-    case unavailable(reason: String) // no keychain item / no token
-    case stale(reason: String) // expired token, auth error
-    case ready(ClaudeUsage)
+struct ClaudeUsageProblem: Error {
+    let message: String
+    static let signedOut = Self(message: "Claude Code isn’t signed in on this Mac.")
+    static let expired = Self(message: "Claude’s sign-in expired. Run claude once to renew it.")
+    static let unavailable = Self(message: "Claude’s limits can’t be read right now.")
 }
 
 @MainActor
@@ -23,16 +24,17 @@ final class ClaudeUsageClient {
     private let log = Logger(subsystem: "com.whoburnedmore.burnbar", category: "claude")
     private var cooldownUntil: Date = .distantPast
 
-    func fetch() async -> ClaudeUsageState? {
-        guard Date() >= cooldownUntil else { return nil } // still rate-limit-gated
+    /// nil while rate-limited: the last numbers still stand.
+    func fetch() async -> Result<ClaudeUsage, ClaudeUsageProblem>? {
+        guard Date() >= cooldownUntil else { return nil }
         // Read the Keychain OFF the main actor: spawning /usr/bin/security and
         // waitUntilExit() block, and a Keychain "Always Allow" prompt would
         // otherwise freeze the entire menu-bar UI on every 60s poll.
         guard let token = await Task.detached(priority: .utility, operation: { Self.readTokenSync() }).value else {
-            return .unavailable(reason: "Claude Code sign-in not found")
+            return .failure(.signedOut)
         }
         if let expiresAt = token.expiresAt, expiresAt < Date() {
-            return .stale(reason: "Claude session expired — run claude to refresh")
+            return .failure(.expired)
         }
 
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
@@ -49,21 +51,21 @@ final class ClaudeUsageClient {
             switch http.statusCode {
             case 200:
                 guard let usage = ClaudeUsage.decode(from: data) else {
-                    return .stale(reason: "unrecognized usage payload")
+                    return .failure(.unavailable)
                 }
-                return .ready(usage)
+                return .success(usage)
             case 401:
-                return .stale(reason: "Claude session expired — run claude to refresh")
+                return .failure(.expired)
             case 429:
                 let retryAfter = (http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)) ?? 300
                 cooldownUntil = Date().addingTimeInterval(retryAfter)
                 log.warning("usage endpoint 429 — cooling down \(Int(retryAfter))s")
-                return nil // keep last known state
+                return nil
             default:
-                return .stale(reason: "usage endpoint HTTP \(http.statusCode)")
+                return .failure(.unavailable)
             }
         } catch {
-            return .stale(reason: "offline: \(error.localizedDescription)")
+            return .failure(.unavailable)
         }
     }
 

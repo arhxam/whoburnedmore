@@ -1,118 +1,66 @@
 import BurnBarCore
 import Foundation
 
-/// Leaderboard data for the always-present island section.
-/// No stored sign-in gets a connect prompt. A stored sign-in with sync off
-/// stays signed in. Network failure gets an offline state.
-enum WbmState: Equatable {
-    case noAccount
-    /// A handle or token is already stored, and leaderboard sync is off.
-    /// `handle` is empty only when a token is stored without a handle.
-    case signedInSyncOff(handle: String)
-    case offline(handle: String)
-    case ready(WbmProfile)
+/// The whoburnedmore account on this Mac, shared with the CLI.
+enum Account: Equatable {
+    case none
+    /// Signed in, and the standing isn't known: sharing is off or still loading.
+    case signedIn(handle: String)
+    case ranked(Standing)
+
+    var handle: String? {
+        switch self {
+        case .none: return nil
+        case .signedIn(let handle): return handle
+        case .ranked(let standing): return standing.handle
+        }
+    }
+
+    var standing: Standing? {
+        if case .ranked(let standing) = self { return standing }
+        return nil
+    }
 }
 
+/// Reads the leaderboard.
 @MainActor
 final class WbmClient {
+    static let userAgent = "burnbar/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")"
+    static let web = ProcessInfo.processInfo.environment["WHOBURNEDMORE_WEB"] ?? "https://whoburnedmore.com"
+
     static func apiBase() -> String? {
         TrustedWebURL.apiOrigin(environment: ProcessInfo.processInfo.environment)
     }
 
-    static func signedInTitle(_ handle: String) -> String {
-        handle.isEmpty ? "Signed in" : "Signed in as @\(handle)"
+    static func profileURL(_ handle: String) -> URL? { URL(string: "\(web)/u/\(handle)") }
+
+    /// The handle in the CLI's config file.
+    static func storedAccount() -> Account {
+        guard let data = try? Data(contentsOf: AuthConfigStore.configFileURL()),
+              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let handle = config["handle"] as? String, !handle.isEmpty else { return .none }
+        return .signedIn(handle: handle)
     }
 
-    static func hasCliToken() -> Bool {
-        storedAccount().hasToken
+    /// nil when the site can't be reached.
+    func fetch() async -> Account? {
+        guard let handle = Self.storedAccount().handle else { return Account.none }
+        guard let api = Self.apiBase() else { return nil }
+        async let profile = get("\(api)/v1/users/\(handle)")
+        async let board = get("\(api)/v1/leaderboard?period=today&by=tokens")
+        guard let profileData = await profile,
+              let standing = Standing(handle: handle, profile: profileData, board: await board.flatMap(Leaderboard.decode))
+        else { return nil }
+        return .ranked(standing)
     }
 
-    /// Sync off is not the same as signed out. Fetching stays disabled either way.
-    static func accountStateForDisabledSync() -> WbmState {
-        let account = storedAccount()
-        if account.hasToken || account.handle != nil {
-            return .signedInSyncOff(handle: account.handle ?? "")
-        }
-        return .noAccount
-    }
-
-    static func configuredHandle() -> String? {
-        storedAccount().handle
-    }
-
-    private struct StoredAccount {
-        var handle: String?
-        var hasToken: Bool
-    }
-
-    /// First config that already has a handle or token. `WHOBURNEDMORE_CONFIG_DIR`
-    /// is checked before `~/.config/whoburnedmore`.
-    private static func storedAccount() -> StoredAccount {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
-            ProcessInfo.processInfo.environment["WHOBURNEDMORE_CONFIG_DIR"].map { URL(fileURLWithPath: $0) },
-            home.appendingPathComponent(".config/whoburnedmore"),
-        ].compactMap { $0 }
-        for dir in candidates {
-            let file = dir.appendingPathComponent("config.json")
-            guard let data = try? Data(contentsOf: file),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let handle = (object["handle"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let token = object["cliToken"] as? String
-            let hasToken = !(token?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            if handle != nil || hasToken {
-                return StoredAccount(handle: handle, hasToken: hasToken)
-            }
-        }
-        return StoredAccount(handle: nil, hasToken: false)
-    }
-
-    func fetch() async -> WbmState {
-        guard let handle = Self.configuredHandle() else { return .noAccount }
-        guard let api = Self.apiBase(),
-              let profileURL = URL(string: "\(api)/v1/users/\(handle)"),
-              let leaderboardURL = URL(string: "\(api)/v1/leaderboard?period=today&by=tokens") else {
-            return .offline(handle: handle)
-        }
-
-        async let profileData = fetchData(from: profileURL)
-        async let leaderboardData = fetchData(from: leaderboardURL)
-
-        guard let data = await profileData,
-              let profile = WbmProfile.decode(handle: handle, data: data) else {
-            return .offline(handle: handle)
-        }
-        guard let boardData = await leaderboardData,
-              let board = WbmLeaderboard.decode(data: boardData) else {
-            // Profile/rank availability remains useful even if the public board
-            // is temporarily stale or unreachable.
-            return .ready(profile)
-        }
-        return .ready(
-            profile.withLeaderboardContext(
-                board.context(for: handle),
-                dailyLeader: board.dailyLeader,
-                generatedAt: board.generatedAt
-            )
-        )
-    }
-
-    private func fetchData(from url: URL) async -> Data? {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 10
-        req.setValue("burnbar/0.8.11", forHTTPHeaderField: "User-Agent")
-        do {
-            let (data, http) = try await BoundedHTTP.data(for: req, maxBytes: 2 * 1024 * 1024)
-            guard http.statusCode == 200 else { return nil }
-            return data
-        } catch {
-            return nil
-        }
-    }
-
-    static func profileURL() -> URL? {
-        guard let handle = configuredHandle() else { return nil }
-        let web = ProcessInfo.processInfo.environment["WHOBURNEDMORE_WEB"] ?? "https://whoburnedmore.com"
-        return URL(string: "\(web)/u/\(handle)")
+    private func get(_ url: String) async -> Data? {
+        guard let url = URL(string: url) else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, http) = try? await BoundedHTTP.data(for: request, maxBytes: 2 * 1024 * 1024),
+              http.statusCode == 200 else { return nil }
+        return data
     }
 }

@@ -45,8 +45,8 @@ targets:
         CFBundleIdentifier: com.whoburnedmore.burnbar
         CFBundleName: whoburnedmore
         CFBundleDisplayName: whoburnedmore
-        CFBundleShortVersionString: "0.8.11"
-        CFBundleVersion: "8011"
+        CFBundleShortVersionString: "0.9.0"
+        CFBundleVersion: "9000"
         CFBundleIconFile: "AppIcon"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
@@ -69,8 +69,8 @@ targets:
         ENABLE_HARDENED_RUNTIME: "YES"
         # Keep these aligned with the explicit Info.plist. Sparkle and notarization
         # validate both values at release time.
-        MARKETING_VERSION: "0.8.11"
-        CURRENT_PROJECT_VERSION: "8011"
+        MARKETING_VERSION: "0.9.0"
+        CURRENT_PROJECT_VERSION: "9000"
 
   BurnBarCoreTests:
     type: bundle.unit-test

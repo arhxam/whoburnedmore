@@ -13,13 +13,8 @@ function summary(generatedAt: string, totalTokens = 10): Summary {
   return {
     generatedAt,
     today: { totalTokens, costUSD: 0 },
-    week: { totalTokens, costUSD: 0 },
     days: [],
     byToolToday: [],
-    byTool14d: [],
-    topModelsToday: [],
-    toolsFound: [],
-    sessionsToday: [],
     partial: false,
   };
 }
@@ -33,6 +28,7 @@ describe("watch scheduling policy", () => {
       debounceMs: 1_500,
       minCollectGapMs: 5_000,
       slowMs: 300_000,
+      slowUploadMaxAgeMs: 120_000,
       watchRescanMs: 60_000,
       nativePollMs: 30_000,
       limitsPollMs: 5_000,

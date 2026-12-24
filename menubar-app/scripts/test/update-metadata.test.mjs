@@ -129,30 +129,15 @@ test("rejects appcast metadata that disagrees with the release artifact", () => 
 });
 
 test("requires every distributed version string to match the project version", () => {
-  const matching = {
+  const standalone = {
     infoPlist: "<key>CFBundleShortVersionString</key><string>0.8.0</string>",
-    webPage: 'const APP_VERSION = "0.8.0";',
-    campaign: 'export const BURNBAR_VERSION = "0.8.0";',
-    wbmClient: 'req.setValue("burnbar/0.8.0", forHTTPHeaderField: "User-Agent")',
-    deviceFlow: 'req.setValue("burnbar/0.8.0", forHTTPHeaderField: "User-Agent")',
-    sidecarMain: 'const VERSION = "0.8.0";',
-    sidecarSync: 'const SIDECAR_CLI_VERSION = "burnbar-0.8.0";',
+    packageVersion: "0.8.0",
   };
-  assert.doesNotThrow(() => validateReleaseVersionSources("0.8.0", matching));
-  const { webPage, campaign, ...standalone } = matching;
-  assert.doesNotThrow(() => validateReleaseVersionSources("0.8.0", { ...standalone, packageVersion: "0.8.0" }));
-  assert.throws(() => validateReleaseVersionSources("0.8.0", { ...standalone, packageVersion: "0.7.9" }), /native package/);
-  assert.throws(() => validateReleaseVersionSources("0.8.0", { ...standalone, webPage, packageVersion: "0.8.0" }), /campaign/);
-  assert.throws(
-    () => validateReleaseVersionSources("0.8.0", { ...matching, sidecarMain: 'const VERSION = "0.7.3";' }),
-    /sidecar main.*0\.8\.0/i
-  );
-  assert.throws(
-    () => validateReleaseVersionSources("0.8.0", { ...matching, campaign: 'export const BURNBAR_VERSION = "0.7.3";' }),
-    /campaign.*0\.8\.0/i
-  );
-  assert.throws(
-    () => validateReleaseVersionSources("0.8.0", { ...matching, deviceFlow: 'burnbar/0.2.0' }),
-    /DeviceFlow.*0\.8\.0/i
-  );
+  const matching = { ...standalone, campaign: 'export const BURNBAR_VERSION = "0.8.0";' };
+  const check = (sources) => () => validateReleaseVersionSources("0.8.0", sources);
+  assert.doesNotThrow(check(matching));
+  assert.doesNotThrow(check(standalone));
+  assert.throws(check({ ...matching, infoPlist: matching.infoPlist.replace("0.8.0", "0.7.3") }), /Info\.plist.*0\.8\.0/);
+  assert.throws(check({ ...standalone, packageVersion: "0.7.9" }), /package\.json.*0\.8\.0/);
+  assert.throws(check({ ...matching, campaign: 'export const BURNBAR_VERSION = "0.7.3";' }), /website.*0\.8\.0/);
 });

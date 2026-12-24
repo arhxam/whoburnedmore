@@ -1,14 +1,16 @@
 import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   collectNativeTier,
   collectSlowTier,
+  keepLastGood,
   mergeTiers,
   resolveCcusageStandalone,
   terminateCollectorProcesses,
+  type Tier,
 } from "../src/collector.js";
 import { watchRoots } from "../src/watch.js";
 
@@ -71,19 +73,17 @@ describe("Codex replay-aware collection", () => {
     } as NodeJS.ProcessEnv;
     const tier = await collectNativeTier(env);
 
-    expect(tier.codex.found).toBe(true);
-    expect(tier.codexReplayAware).toBe(true);
-    expect(tier.codex.entries).toHaveLength(1);
-    expect(tier.codex.entries[0].model).toBe("gpt-5.6-codex");
+    expect(tier.failed.has("codex")).toBe(false);
+    const codex = tier.rows.get("codex")!;
+    expect(codex).toHaveLength(1);
+    expect(codex[0].model).toBe("gpt-5.6-codex");
     expect(
-      tier.codex.entries[0].inputTokens +
-        tier.codex.entries[0].outputTokens +
-        tier.codex.entries[0].cacheCreationTokens +
-        tier.codex.entries[0].cacheReadTokens,
+      codex[0].inputTokens + codex[0].outputTokens + codex[0].cacheCreationTokens + codex[0].cacheReadTokens,
     ).toBe(1_000);
 
+    // The slow tier never reads Codex a second time.
     const slow = await collectSlowTier(env, { offline: true });
-    expect(slow.bySource.get("codex")?.[0]?.model).toBe("gpt-5.6-codex");
+    expect(slow.rows.has("codex")).toBe(false);
     // This parser-only test must never inherit a real Cursor session and wait
     // on cursor.com. The fake ccusage children finish comfortably under 5s.
     expect(Date.now() - startedAt).toBeLessThan(5_000);
@@ -125,13 +125,11 @@ describe("Codex replay-aware collection", () => {
     const cachePath = join(root, "cache", "native-cache-claude.json");
     const cacheTime = (await stat(cachePath)).mtimeMs;
     const idle = await collectNativeTier(env);
-    expect(idle.claude.entries).toEqual(initial.claude.entries);
-    expect(idle.claude.filesScanned).toBe(0);
+    expect(idle.rows.get("claude")).toEqual(initial.rows.get("claude"));
     expect((await stat(cachePath)).mtimeMs).toBe(cacheTime);
     await writeFile(transcript, fixture(200));
     const updated = await collectNativeTier(env);
-    expect(updated.claude.filesScanned).toBe(1);
-    expect(updated.claude.entries[0]?.inputTokens).toBe(200);
+    expect(updated.rows.get("claude")?.[0]?.inputTokens).toBe(200);
   });
 
   it("does not publish native Codex fallback rows when ccusage fails", async () => {
@@ -170,9 +168,9 @@ describe("Codex replay-aware collection", () => {
       BURNBAR_CACHE_DIR: join(root, "cache"),
     } as NodeJS.ProcessEnv);
 
-    expect(tier.codexReplayAware).toBe(false);
-    expect(tier.codex.entries).toEqual([]);
-    expect(tier.toolsFound).not.toContain("codex");
+    expect(tier.failed.has("codex")).toBe(true);
+    expect(tier.rows.get("codex")).toEqual([]);
+    expect(tier.partial).toBe(true);
   });
 
   it("reuses the replay-aware Codex result between frequent native safety polls", async () => {
@@ -235,10 +233,11 @@ setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
     expect(pid).not.toBeNull();
     terminateCollectorProcesses();
     await pending;
-    expect(() => process.kill(pid!, 0)).toThrow();
+    // The read settles as soon as it is aborted; the child exits just after.
+    await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), 2_000);
   });
 
-  it("avoids idle parser launches, shares fast/slow Codex work and caps all parser children at two", async () => {
+  it("avoids idle parser launches, reads Codex once and caps all parser children at two", async () => {
     const root = await mkdtemp(join(tmpdir(), "burnbar-parser-budget-"));
     const bin = join(root, "counting-ccusage");
     const events = join(root, "events");
@@ -283,115 +282,95 @@ setTimeout(() => {
     const changed = (await readFile(events, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     expect(changed.filter((event) => event.source === "codex" && event.delta === 1)).toHaveLength(2);
   });
+});
 
-  it("keeps replay-aware Codex rows when merging with a native fallback", () => {
-    const base = {
-      date: "2026-08-09",
-      tool: "codex",
-      model: "gpt-5.6-codex",
-      outputTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      costUSD: 0,
-      origin: "cli" as const,
-      verified: false,
-    };
-    const merged = mergeTiers(
-      {
-        claude: { entries: [], found: false, filesScanned: 0 },
-        codex: {
-          entries: [{ ...base, inputTokens: 6_700, requestCount: 10 }],
-          found: true,
-          filesScanned: 1,
-        },
-        others: [],
-        toolsFound: ["codex"],
-        partial: false,
-        codexReplayAware: false,
-      },
-      {
-        bySource: new Map([["codex", [{ ...base, inputTokens: 1_000 }]]]),
-        succeededSources: new Set(["codex"]),
-        cursor: [],
-        sessions: [],
-        toolsFound: ["codex"],
-      },
-      { preferSlowCodex: true },
-    );
-    expect(merged).toHaveLength(1);
-    expect(merged[0].inputTokens).toBe(1_000);
-    expect(merged[0].requestCount).toBeUndefined();
+const row = (tool: string, inputTokens: number) => ({
+  date: "2026-12-14",
+  tool,
+  model: `${tool}-model`,
+  inputTokens,
+  outputTokens: 0,
+  cacheCreationTokens: 0,
+  cacheReadTokens: 0,
+  costUSD: 0,
+  origin: "cli" as const,
+  verified: false,
+});
+const tier = (rows: Record<string, ReturnType<typeof row>[]>, failed: string[] = []): Tier => ({
+  rows: new Map(Object.entries(rows)),
+  failed: new Set(failed),
+  partial: failed.length > 0,
+});
+const totals = (entries: ReturnType<typeof mergeTiers>) =>
+  Object.fromEntries(entries.map((e) => [e.tool, e.inputTokens]));
+
+describe("merging what was read", () => {
+  it("adds the slow tier's tools to the native ones", () => {
+    const merged = mergeTiers(tier({ claude: [row("claude", 10)], codex: [row("codex", 20)] }), tier({ cursor: [row("cursor", 5)] }));
+    expect(totals(merged)).toEqual({ claude: 10, codex: 20, cursor: 5 });
   });
 
-  it("keeps a fresh replay-aware fast result over an older slow snapshot", () => {
-    const base = {
-      date: "2026-08-09",
-      tool: "codex",
-      model: "gpt-5.6-codex",
-      outputTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      costUSD: 0,
-      origin: "cli" as const,
-      verified: false,
-    };
-    const merged = mergeTiers(
-      {
-        claude: { entries: [], found: false, filesScanned: 0 },
-        codex: {
-          entries: [{ ...base, inputTokens: 1_200 }],
-          found: true,
-          filesScanned: 0,
-        },
-        codexReplayAware: true,
-        others: [],
-        toolsFound: ["codex"],
-        partial: false,
-      },
-      {
-        bySource: new Map([["codex", [{ ...base, inputTokens: 1_000 }]]]),
-        succeededSources: new Set(),
-        cursor: [],
-        sessions: [],
-        toolsFound: ["codex"],
-      },
-    );
-    expect(merged).toHaveLength(1);
-    expect(merged[0].inputTokens).toBe(1_200);
+  it("uses the slow Claude fallback only when the native reader has nothing", () => {
+    const slow = tier({ claude: [row("claude", 99)] });
+    expect(totals(mergeTiers(tier({ claude: [row("claude", 10)] }), slow))).toEqual({ claude: 10 });
+    expect(totals(mergeTiers(tier({ claude: [] }, ["claude"]), slow))).toEqual({ claude: 99 });
   });
 
-  it("treats a successful empty Codex result as authoritative", () => {
-    const base = {
-      date: "2026-08-09",
-      tool: "codex",
-      model: "gpt-5.6-codex",
-      inputTokens: 1_200,
-      outputTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      costUSD: 0,
-      origin: "cli" as const,
-      verified: false,
-    };
-    const merged = mergeTiers(
-      {
-        claude: { entries: [], found: false, filesScanned: 0 },
-        codex: { entries: [base], found: true, filesScanned: 0 },
-        codexReplayAware: true,
-        others: [],
-        toolsFound: ["codex"],
-        partial: false,
-      },
-      {
-        bySource: new Map([["codex", []]]),
-        succeededSources: new Set(["codex"]),
-        cursor: [],
-        sessions: [],
-        toolsFound: [],
-      },
-      { preferSlowCodex: true },
-    );
-    expect(merged).toEqual([]);
+  it("keeps a failed source's last good rows, but believes a successful empty read", () => {
+    const first = tier({ codex: [row("codex", 20)], cursor: [row("cursor", 5)] });
+    const failed = keepLastGood(first, tier({ codex: [], cursor: [row("cursor", 6)] }, ["codex"]));
+    expect(totals(mergeTiers(failed, null))).toEqual({ codex: 20, cursor: 6 });
+    // The next failure still has the rows retained by the previous one.
+    expect(totals(mergeTiers(keepLastGood(failed, tier({ codex: [], cursor: [] }, ["codex"])), null))).toEqual({ codex: 20 });
+    expect(totals(mergeTiers(keepLastGood(failed, tier({ codex: [], cursor: [] })), null))).toEqual({});
+  });
+});
+
+describe("tools beyond Claude and Codex", () => {
+  it("reads Hermes profiles, AutoClaw, Devin and the tokscale-only tools like the CLI does", async () => {
+    const root = await mkdtemp(join(tmpdir(), "burnbar-long-tail-"));
+    const today = new Date().toISOString().slice(0, 10);
+    const ccusage = join(root, "ccusage");
+    await writeFile(ccusage, `#!/usr/bin/env node
+const [source, kind] = process.argv.slice(2);
+const daily = (n) => ({ daily: [{ date: ${JSON.stringify(today)}, totalCost: 0, modelBreakdowns: [
+  { modelName: "m", inputTokens: n, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, cost: 0 }] }] });
+let out = { daily: [] };
+if (source === "gemini") process.exit(1);
+if (source === "hermes") {
+  const profile = process.env.HERMES_HOME.includes("profiles");
+  out = kind === "session" ? { sessions: [{ sessionId: profile ? "b" : "a" }] } : daily(profile ? 7 : 3);
+}
+if (source === "openclaw") out = (process.env.OPENCLAW_DIR || "").includes("autoclaw") ? daily(11) : { daily: [] };
+process.stdout.write(JSON.stringify(out));
+`);
+    const tokscale = join(root, "tokscale");
+    await writeFile(tokscale, `#!/usr/bin/env node
+const client = (client, input) => ({ client, modelId: client + "-model", tokens: { input }, cost: 0 });
+process.stdout.write(JSON.stringify({ contributions: [{ date: ${JSON.stringify(today)}, clients: [
+  client("zed", 13), client("devin-cli", 17), client("claude", 999)] }] }));
+`);
+    await Promise.all([ccusage, tokscale].map((bin) => chmod(bin, 0o755)));
+    const profile = join(root, ".hermes", "profiles", "bot");
+    await mkdir(profile, { recursive: true });
+    await mkdir(join(root, ".openclaw-autoclaw"), { recursive: true });
+    await writeFile(join(root, ".hermes", "state.db"), "a");
+    await writeFile(join(profile, "state.db"), "b");
+
+    const slow = await collectSlowTier({
+      PATH: process.env.PATH,
+      HOME: root,
+      HERMES_HOME: join(root, ".hermes"),
+      OPENCLAW_DIR: "",
+      BURNBAR_CACHE_DIR: join(root, "cache"),
+      BURNBAR_CCUSAGE: ccusage,
+      BURNBAR_TOKSCALE: tokscale,
+    } as NodeJS.ProcessEnv, { offline: true });
+
+    // Claude is never double counted, whatever tokscale returns.
+    expect(totals(mergeTiers(tier({}), slow))).toEqual({ hermes: 10, autoclaw: 11, zed: 13, devin: 17 });
+    expect(slow.failed.has("gemini")).toBe(true);
+    expect(slow.failed.has("goose")).toBe(false);
   });
 });
 
@@ -425,12 +404,11 @@ describe("Claude permission-denied transcripts", () => {
           WHOBURNEDMORE_PRICING_OFFLINE: "1",
         } as NodeJS.ProcessEnv;
         const tier = await collectNativeTier(env);
-        expect(tier.claude.found).toBe(true);
-        expect(tier.claude.permissionDenied).toEqual([locked]);
-        expect(tier.claude.entries[0].outputTokens).toBe(40);
+        expect(tier.failed.has("claude")).toBe(false);
+        expect(tier.rows.get("claude")![0].outputTokens).toBe(40);
         // The CLI would restore a last-good fingerprint here; the sidecar can't,
         // so it must not send a (possibly lowered) request count at all.
-        expect(tier.claude.entries.every((e) => e.requestCount === undefined)).toBe(true);
+        expect(tier.rows.get("claude")!.every((e) => e.requestCount === undefined)).toBe(true);
         expect(tier.partial).toBe(true);
       } finally {
         await chmod(locked, 0o644);

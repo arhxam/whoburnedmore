@@ -20,14 +20,6 @@ final class DeviceFlow: ObservableObject {
     private let log = Logger(subsystem: "com.whoburnedmore.burnbar", category: "deviceflow")
     private var pollTask: Task<Void, Never>?
 
-    static func configFileURL() -> URL {
-        if let dir = ProcessInfo.processInfo.environment["WHOBURNEDMORE_CONFIG_DIR"], !dir.isEmpty {
-            return URL(fileURLWithPath: dir).appendingPathComponent("config.json")
-        }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/whoburnedmore/config.json")
-    }
-
     func start() {
         pollTask?.cancel()
         state = .starting
@@ -47,9 +39,7 @@ final class DeviceFlow: ObservableObject {
             let start: StartResp = try await post(url: "\(api)/v1/auth/device", body: [:])
             try Task.checkCancellation()
             state = .waiting(userCode: start.userCode)
-            let webBase = ProcessInfo.processInfo.environment["WHOBURNEDMORE_WEB"]
-                ?? "https://whoburnedmore.com"
-            if let allowedBase = URL(string: webBase),
+            if let allowedBase = URL(string: WbmClient.web),
                let url = TrustedWebURL.deviceVerification(
                    start.verifyUrl,
                    allowedBase: allowedBase
@@ -75,11 +65,11 @@ final class DeviceFlow: ObservableObject {
                     guard let token = poll.token,
                           let refreshToken = poll.refreshToken,
                           let handle = poll.handle else {
-                        state = .failed("malformed token response")
+                        state = .failed("The sign-in response couldn’t be read.")
                         return
                     }
                     let anonKey = try AuthConfigStore.persist(
-                        url: Self.configFileURL(),
+                        url: AuthConfigStore.configFileURL(),
                         token: token,
                         refreshToken: refreshToken,
                         handle: handle
@@ -88,13 +78,13 @@ final class DeviceFlow: ObservableObject {
                     state = .connected(handle: handle)
                     return
                 case "expired":
-                    state = .failed("code expired — try again")
+                    state = .failed("The code expired.")
                     return
                 default:
                     continue // pending
                 }
             }
-            if case .waiting = state { state = .failed("timed out — try again") }
+            if case .waiting = state { state = .failed("Sign-in timed out.") }
         } catch {
             if !Task.isCancelled { state = .failed(error.localizedDescription) }
         }
@@ -116,7 +106,7 @@ final class DeviceFlow: ObservableObject {
             ? (try? JSONDecoder().decode(BindResp.self, from: data))?.refreshToken
             : nil
         try? AuthConfigStore.recordDeviceBound(
-            url: Self.configFileURL(),
+            url: AuthConfigStore.configFileURL(),
             refreshToken: refreshToken
         )
     }
@@ -147,7 +137,7 @@ final class DeviceFlow: ObservableObject {
         req.httpMethod = "POST"
         req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("burnbar/0.8.11", forHTTPHeaderField: "User-Agent")
+        req.setValue(WbmClient.userAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, http) = try await BoundedHTTP.data(for: req, maxBytes: 512 * 1024)
         guard (200..<300).contains(http.statusCode) else {

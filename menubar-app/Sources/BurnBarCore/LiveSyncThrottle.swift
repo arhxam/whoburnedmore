@@ -37,6 +37,11 @@ public struct LiveSyncThrottle {
         return max(0, minimumInterval - now.timeIntervalSince(lastAttemptAt))
     }
 
+    /// The server may not have the last total after all: retry until it does.
+    public mutating func markFailed() {
+        lastSyncedTokens = nil
+    }
+
     public mutating func markSynced(tokens: Int) {
         guard tokens > 0 else { return }
         lastSyncedTokens = tokens

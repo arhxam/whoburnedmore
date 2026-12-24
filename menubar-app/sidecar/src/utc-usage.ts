@@ -3,6 +3,9 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DailyUsageEntry } from "../../../src/shared.js";
 
+/** Amp and Capy report UTC days already; every other reader uses local days. */
+const UTC_TOOLS = new Set(["amp", "capy"]);
+
 interface Portion { date: string; tokens: number; costUSD: number }
 interface RecordDay {
   date: string;
@@ -59,6 +62,10 @@ export class UtcUsage {
       if (e.date < since || e.date > tomorrow) continue;
       const { date, tool, model, costUSD } = e;
       const tokens = e.inputTokens + e.outputTokens + e.cacheCreationTokens + e.cacheReadTokens;
+      if (UTC_TOOLS.has(tool)) {
+        result.push({ date, tool, model, tokens, costUSD });
+        continue;
+      }
       const key = createHash("sha256").update(JSON.stringify([date, tool, model, e.origin ?? "cli"])).digest("hex");
       const old = this.rows.get(key);
       let other = old?.other;

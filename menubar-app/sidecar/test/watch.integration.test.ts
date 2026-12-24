@@ -14,6 +14,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -103,7 +105,7 @@ function fakeCodexParser(root: string): string {
 const fs = require("node:fs");
 const path = require("node:path");
 if (process.argv[2] !== "codex") {
-  process.stdout.write(JSON.stringify(process.argv[2] === "session" ? { sessions: [] } : { daily: [] }));
+  process.stdout.write(JSON.stringify({ daily: [] }));
   process.exit(0);
 }
 let latest = null;
@@ -176,7 +178,7 @@ require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)
 setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
 `);
     chmodSync(parser, 0o755);
-    const sync = spawn(BIN, ["sync", "--native-only", "--dry-run"], {
+    const sync = spawn(BIN, ["sync", "--dry-run"], {
       env: {
         ...process.env,
         HOME: syncRoot,
@@ -184,6 +186,7 @@ setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
         CODEX_HOME: join(syncRoot, "codex"),
         BURNBAR_CACHE_DIR: join(syncRoot, "cache"),
         BURNBAR_CCUSAGE: parser,
+        BURNBAR_TOKSCALE: "",
         WHOBURNEDMORE_PRICING_OFFLINE: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -371,9 +374,9 @@ setTimeout(() => process.stdout.write('{"daily":[]}'), 60000);
       slowParser,
       `#!/usr/bin/env node
 const source = process.argv[2];
-const empty = source === "session" ? { sessions: [] } : { daily: [] };
+const empty = { daily: [] };
 if (source === "codex") process.stdout.write(JSON.stringify(empty));
-else if (source === "claude" || source === "session") setTimeout(() => process.stdout.write(JSON.stringify(empty)), 2500);
+else if (source === "copilot") setTimeout(() => process.stdout.write(JSON.stringify(empty)), 2500);
 else if (source === "gemini") setTimeout(() => {
   const payload = { daily: [{
     date: new Date().toLocaleDateString("en-CA"),
@@ -416,7 +419,7 @@ else process.stdout.write(JSON.stringify(empty));
         const ev = parseEvent(buffer.slice(0, idx));
         buffer = buffer.slice(idx + 1);
         if (ev?.type === "snapshot" && ev.summary.today.totalTokens === 1010) sawNative = true;
-        if (ev?.type === "snapshot" && ev.summary.toolsFound.includes("gemini")) {
+        if (ev?.type === "snapshot" && ev.summary.byToolToday.some((t) => t.tool === "gemini")) {
           sawEnriched = ev.summary.today.totalTokens === 1087;
         }
       }
@@ -655,7 +658,7 @@ else process.stdout.write(JSON.stringify(empty));
     // Resident mode: the collect above must not have written the cache file yet.
     expect(() => readFileSync(join(cacheDir, "native-cache-claude.json"))).toThrow();
 
-    child.stdin!.write(JSON.stringify({ cmd: "sync", id: "s1", nativeOnly: true }) + "\n");
+    child.stdin!.write(JSON.stringify({ cmd: "sync", id: "s1" }) + "\n");
     await waitFor(() => events.some((e) => e.type === "syncResult"), 30_000, "sync result");
     const result = events.find((e) => e.type === "syncResult") as Extract<Event, { type: "syncResult" }>;
     expect(result.id).toBe("s1");
@@ -667,7 +670,7 @@ else process.stdout.write(JSON.stringify(empty));
     mkdirSync(join(syncRoot, "no-config"), { recursive: true });
     writeFileSync(join(syncRoot, "no-config", "config.json"), JSON.stringify({ cliToken: "t".repeat(32) }));
     child.stdin!.write(
-      JSON.stringify({ cmd: "sync", id: "s2", nativeOnly: true }) + "\n" +
+      JSON.stringify({ cmd: "sync", id: "s2" }) + "\n" +
       JSON.stringify({ cmd: "cancelSync" }) + "\n",
     );
     await waitFor(
@@ -685,6 +688,70 @@ else process.stdout.write(JSON.stringify(empty));
     const flushed = JSON.parse(readFileSync(join(cacheDir, "native-cache-claude.json"), "utf8"));
     expect(Object.keys(flushed.files)).toHaveLength(1);
     rmSync(syncRoot, { recursive: true, force: true });
+  });
+
+  it("uploads slow-tier rows that no sync has included yet, however old the read", { timeout: 60_000 }, async () => {
+    await stopChild(child);
+    child = null;
+    const root = mkdtempSync(join(tmpdir(), "bb-watch-late-sync-"));
+    const uploads: { entries: { tool: string }[] }[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.url === "/v1/submit") uploads.push(JSON.parse(body));
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ rank: 1, totalTokens: 87, totalCostUSD: 0, profileUrl: "http://127.0.0.1/u/x" }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const parser = join(root, "ccusage.cjs");
+    writeFileSync(parser, `#!/usr/bin/env node
+const daily = process.argv[2] === "gemini" ? [{ date: new Date().toLocaleDateString("en-CA"), totalCost: 0,
+  modelBreakdowns: [{ modelName: "gemini-test", inputTokens: 77, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0, cost: 0 }] }] : [];
+process.stdout.write(JSON.stringify({ daily }));
+`);
+    chmodSync(parser, 0o755);
+    mkdirSync(join(root, "claude", "projects", "proj"), { recursive: true });
+    writeFileSync(join(root, "claude", "projects", "proj", "s.jsonl"), claudeLine("req_late", 1000));
+    mkdirSync(join(root, "config"));
+    writeFileSync(join(root, "config", "config.json"), JSON.stringify({ cliToken: "t".repeat(32), handle: "x" }));
+    child = spawn(BIN, ["watch"], {
+      env: {
+        ...process.env,
+        HOME: root,
+        CLAUDE_CONFIG_DIR: join(root, "claude"),
+        CODEX_HOME: join(root, "missing-codex"),
+        BURNBAR_CACHE_DIR: join(root, "cache"),
+        BURNBAR_CCUSAGE: parser,
+        BURNBAR_TOKSCALE: "",
+        BURNBAR_SLOW_INTERVAL_MS: "600000",
+        BURNBAR_SLOW_UPLOAD_MAX_AGE_MS: "2000",
+        BURNBAR_NATIVE_POLL_MS: "600000",
+        WHOBURNEDMORE_CONFIG_DIR: join(root, "config"),
+        WHOBURNEDMORE_API: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        WHOBURNEDMORE_PRICING_OFFLINE: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout!.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    const sync = async (id: string) => {
+      child!.stdin!.write(JSON.stringify({ cmd: "sync", id }) + "\n");
+      await waitFor(() => output.includes(`"id":"${id}"`), 30_000, `sync ${id}`);
+      return uploads.at(-1)!.entries.map((e) => e.tool).sort();
+    };
+    await waitFor(() => output.includes('"tool":"gemini"'), 30_000, "slow tier snapshot");
+    await delay(2_200);
+    expect(await sync("late")).toEqual(["claude", "gemini"]);
+    // Once uploaded, the server has them: later syncs don't read them again.
+    await delay(2_200);
+    expect(await sync("again")).toEqual(["claude"]);
+
+    await stopChild(child);
+    child = null;
+    server.close();
+    rmSync(root, { recursive: true, force: true });
   });
 });
 

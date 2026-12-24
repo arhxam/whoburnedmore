@@ -33,6 +33,11 @@ describe("UTC display boundaries", () => {
       } finally { rmSync(dir, { recursive: true, force: true }); }
     },
   );
+  it("leaves tools that already report UTC days alone", () => {
+    const row = { ...make("2026-12-14", 500), tool: "amp" };
+    const rows = new UtcUsage().portions([row], new Date("2026-12-15T01:00Z"), -480);
+    expect(rows).toEqual([expect.objectContaining({ date: "2026-12-14", tokens: 500, costUSD: 5 })]);
+  });
   it("preserves the new UTC portion past California midnight", () => {
     const clock = new UtcUsage();
     const read = (hour: string, n: number) => clock.portions([make("2026-12-14", n)], new Date(hour), -480);

@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 CCU_ARCH="arm64"
 [[ "$(uname -m)" == "x86_64" ]] && CCU_ARCH="x64"
+export BURNBAR_TOKSCALE="${BURNBAR_TOKSCALE:-node_modules/@tokscale/cli-darwin-${CCU_ARCH}/bin/tokscale}"
 CCU_DEFAULT="node_modules/@ccusage/ccusage-darwin-${CCU_ARCH}/bin/ccusage"
 export BURNBAR_CCUSAGE="${BURNBAR_CCUSAGE:-$CCU_DEFAULT}"
 CCU_TEMP=""
@@ -28,8 +29,8 @@ sidecar/dist/burnbar-sidecar snapshot > "$OUT" 2>/dev/null
 import json, sys
 s = json.load(open(sys.argv[1]))
 tokens = s["today"]["totalTokens"]
-tools = s["toolsFound"]
+tools = [t["tool"] for t in s["byToolToday"]]
 assert tokens > 0, f"today.totalTokens={tokens}, expected > 0"
-assert len(tools) >= 2, f"toolsFound={tools}, expected >= 2"
+assert len(tools) >= 2, f"tools today={tools}, expected >= 2"
 print(f"PASS today.totalTokens={tokens} tools={tools}")
 EOF

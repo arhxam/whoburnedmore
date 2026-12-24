@@ -9,6 +9,7 @@ export const DEFAULT_WATCH_INTERVALS = {
   debounceMs: 1_500,
   minCollectGapMs: 5_000,
   slowMs: 5 * 60_000,
+  slowUploadMaxAgeMs: 2 * 60_000,
   watchRescanMs: 60_000,
   nativePollMs: 30_000,
   limitsPollMs: 5_000,
@@ -19,6 +20,8 @@ export interface WatchIntervals {
   debounceMs: number;
   minCollectGapMs: number;
   slowMs: number;
+  /** Older slow-tier rows are read again before an upload includes them. */
+  slowUploadMaxAgeMs: number;
   watchRescanMs: number;
   nativePollMs: number;
   limitsPollMs: number;
@@ -34,6 +37,11 @@ export function watchIntervals(env: NodeJS.ProcessEnv = process.env): WatchInter
       DEFAULT_WATCH_INTERVALS.minCollectGapMs,
     ),
     slowMs: envInterval(env, "BURNBAR_SLOW_INTERVAL_MS", DEFAULT_WATCH_INTERVALS.slowMs),
+    slowUploadMaxAgeMs: envInterval(
+      env,
+      "BURNBAR_SLOW_UPLOAD_MAX_AGE_MS",
+      DEFAULT_WATCH_INTERVALS.slowUploadMaxAgeMs,
+    ),
     watchRescanMs: envInterval(
       env,
       "BURNBAR_WATCH_RESCAN_MS",

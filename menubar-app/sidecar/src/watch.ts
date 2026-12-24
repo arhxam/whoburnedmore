@@ -1,7 +1,7 @@
 /**
  * Live mode: FSEvents (fs.watch recursive) on every tool's log root drives the
  * fast native tier — the per-file caches make a re-collect after one new JSONL
- * line a sub-second affair. The ccusage long-tail + Cursor API run on a slow
+ * line a sub-second affair. Every other tool (see collectSlowTier) runs on a slow
  * timer. Emits protocol NDJSON on stdout; reads {"cmd":...} lines on stdin.
  */
 import { existsSync, watch, type FSWatcher } from "node:fs";
@@ -17,20 +17,18 @@ import { enableResidentCaches, flushResidentCaches } from "../../../src/native/f
 import { CodexLimitsReader, reconcileCodexLimits } from "./codex-limits.js";
 import {
   burnbarCacheDir,
-  claudeSessionNames,
   collectNativeTier,
   collectSlowTier,
+  keepLastGood,
   mergeTiers,
   terminateCollectorProcesses,
-  type NativeTier,
-  type SlowTier,
+  type Tier,
 } from "./collector.js";
 import { fetchCursorLimits, reconcileCursorLimits } from "./cursor-limits.js";
-import { ALERT_THRESHOLDS, detectAlerts, forecastLimitHit, type PercentSample } from "./forecast.js";
 import { emit, PROTOCOL_VERSION, type CursorLimits, type Limits } from "./protocol.js";
 import { UtcUsage } from "./utc-usage.js";
 import { summarize } from "./summarize.js";
-import { runSync } from "./sync.js";
+import { collectForSync, runSync } from "./sync.js";
 import {
   FixedWindowCoalescer,
   shouldForceLimitDiscovery,
@@ -76,7 +74,16 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   if (env.BURNBAR_RESIDENT_CACHE !== "0") enableResidentCaches({ flushIntervalMs: 60_000 });
   const codexLimitReader = new CodexLimitsReader(env);
 
-  let slow: SlowTier | null = null;
+  /** The latest reads. `shown*` keep a failed source's last good rows for the
+   *  dashboard; `last*` are exactly what was read, which is what syncs upload. */
+  let shownNative: Tier | null = null;
+  let shownSlow: Tier | null = null;
+  let lastNative: { tier: Tier; at: number } | null = null;
+  let lastSlow: { tier: Tier; at: number } | null = null;
+  /** The slow tier the running sync includes, and the last one that got there. */
+  let sentSlow: Tier | null = null;
+  let uploadedSlow: Tier | null = null;
+  let forceCodex = false;
   let cursorLimits: CursorLimits = {
     present: false,
     planPercent: null,
@@ -96,11 +103,6 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
    * ("dirty"), nothing arrived ("clean": reuse the last aggregate with no disk
    * I/O), or a safety poll wants a cheap metadata check ("verify"). */
   let claudeState: "dirty" | "verify" | "clean" = "dirty";
-  /** The latest complete native tier, reused by in-process live syncs. */
-  let lastNative: { tier: NativeTier; at: number } | null = null;
-  let prevCodexPercent: number | null = null;
-  const codexSamples: PercentSample[] = [];
-  let lastCodexSampleAt: string | null = null;
   let lastLimitsSignature: string | null = null;
   let lastSummarySignature: string | null = null;
   let lastCodexLimits: Limits["codex"] | null = null;
@@ -113,40 +115,6 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
       now,
     );
     if (codex.present) lastCodexLimits = codex;
-    const observedPercents = [codex.primary?.usedPercent, codex.secondary?.usedPercent]
-      .filter((percent): percent is number => percent !== null && percent !== undefined);
-    const percent = observedPercents.length > 0 ? Math.max(...observedPercents) : null;
-
-    // A single rate-limit payload can be observed by many 1s polls. Only feed
-    // trend/alert state for a new provider observation (or our synthetic reset
-    // transition), otherwise duplicate flat samples drown the real slope.
-    const observationKey = `${codex.capturedAt ?? "none"}:${percent ?? "none"}`;
-    if (codex.present && observationKey !== lastCodexSampleAt) {
-      lastCodexSampleAt = observationKey;
-      if (codex.primary?.usedPercent != null) {
-        codexSamples.push({ at: now, percent: codex.primary.usedPercent });
-        while (codexSamples.length > 240) codexSamples.shift();
-      }
-      if (percent !== null) {
-        for (const alert of detectAlerts(prevCodexPercent, percent)) {
-          emit({
-            type: "alert",
-            kind: alert.kind,
-            provider: "codex",
-            ...(alert.level !== undefined ? { level: alert.level } : {}),
-            percent: alert.percent,
-          });
-        }
-        prevCodexPercent = percent;
-      }
-    }
-    // Re-attach the current forecast to every freshly parsed object so an
-    // unchanged poll cannot make it disappear from the next emitted payload.
-    if (codex.primary?.usedPercent != null) {
-      const hit = forecastLimitHit(codexSamples, now);
-      codex.primary.forecastHitAt = hit === null ? null : new Date(hit).toISOString();
-    }
-
     const limits: Limits = { codex, cursor: cursorLimits };
     const signature = JSON.stringify(limits);
     if (signature !== lastLimitsSignature) {
@@ -191,27 +159,20 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
       const firstPaint = lastSummarySignature === null;
       const claudeChanged = claudeState === "dirty" ? true : claudeState === "clean" ? false : undefined;
       claudeState = "clean";
-      let native: NativeTier;
+      const codexForced = forceCodex;
+      forceCodex = false;
+      let native: Tier;
       try {
-        native = await collectNativeTier(env, { firstPaint, claudeChanged });
+        native = await collectNativeTier(env, { firstPaint, claudeChanged, forceCodex: codexForced });
       } catch (err) {
         claudeState = "dirty";
         throw err;
       }
-      if (native.claude.timedOut && !native.claude.permissionDenied) claudeState = "dirty";
+      if (native.failed.has("claude")) claudeState = "dirty";
       // First paint skips live pricing; never upload from that tier.
       if (!firstPaint) lastNative = { tier: native, at: Date.now() };
-      const entries = mergeTiers(native, slow);
-      const toolsFound = [...new Set([...native.toolsFound, ...(slow?.toolsFound ?? [])])];
-      const summary = summarize(
-        entries,
-        toolsFound,
-        native.partial,
-        new Date(),
-        slow?.sessions ?? [],
-        claudeSessionNames(env),
-        clock,
-      );
+      shownNative = keepLastGood(shownNative, native);
+      const summary = summarize(mergeTiers(shownNative, shownSlow), native.partial, new Date(), clock);
       clock.save();
       const signature = stableSummarySignature(summary);
       if (signature !== lastSummarySignature) {
@@ -238,73 +199,79 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
     }
   };
 
-  // Live leaderboard syncs used to start a cold `sync --native-only` process
-  // up to twice a minute. That process reloaded every parse cache and re-ran
-  // the Codex parser over the whole session archive. Here they reuse this
-  // process's warm caches and the native tier the UI is already showing.
+  // Every other tool, plus Cursor plan limits, on the slow timer. Requests that
+  // arrive while a run is in progress share it, so two runs can never overlap
+  // and let the older one finish last.
+  let slowRun: Promise<void> | null = null;
+  const refreshSlow = (): Promise<void> => {
+    slowRun ??= (async () => {
+      const claudeFallback = !shownNative?.rows.get("claude")?.length;
+      const [tier, cursor] = await Promise.all([
+        collectSlowTier(env, { claudeFallback }).catch(() => null),
+        fetchCursorLimits(env),
+      ]);
+      cursorLimits = reconcileCursorLimits(cursorLimits, cursor);
+      if (tier) {
+        lastSlow = { tier, at: Date.now() };
+        shownSlow = keepLastGood(shownSlow, tier);
+      }
+      void collectAndEmit();
+    })().finally(() => {
+      slowRun = null;
+    });
+    return slowRun;
+  };
+
+  // Leaderboard syncs run in this process: they reuse its warm caches and the
+  // rows it read moments ago instead of reading every log again.
   let syncChain: Promise<unknown> = Promise.resolve();
   /** Bumped by {"cmd":"cancelSync"} (sync turned off): queued and in-flight
    * syncs stop before they upload anything. */
   let syncCancelGeneration = 0;
-  const runInProcessSync = (id: string, nativeOnly: boolean) => {
+  /** `full`: the user asked for it (or the Mac woke up), so reread everything. */
+  const collectUsage = async (full: boolean) => {
+    if (full) {
+      claudeState = "dirty";
+      forceCodex = true;
+      await refreshSlow();
+    }
+    const slowIsRecent = () =>
+      lastSlow !== null && Date.now() - lastSlow.at <= intervals.slowUploadMaxAgeMs;
+    // Rows too old to upload that no sync has included yet (uploads failed for a
+    // while): read them again, or this sync would silently leave them out.
+    if (lastSlow && lastSlow.tier !== uploadedSlow && !slowIsRecent()) await refreshSlow();
+    if (currentCollect) await currentCollect;
+    if (!lastNative || Date.now() - lastNative.at > 15_000) await collectAndEmit();
+    // collectAndEmit reports its own failures instead of throwing, so a failed
+    // refresh leaves an old tier behind. Never upload one: an hours-old tier has
+    // lower day totals than the CLI may already have sent.
+    if (!lastNative || Date.now() - lastNative.at > 30_000) return collectForSync(env);
+    return { native: lastNative.tier, slow: slowIsRecent() ? lastSlow!.tier : null };
+  };
+  const runInProcessSync = (id: string, full: boolean) => {
     const generation = syncCancelGeneration;
     syncChain = syncChain.then(async () => {
       const lines: string[] = [];
       let code = 1;
       try {
-        if (currentCollect) await currentCollect;
-        if (!lastNative || Date.now() - lastNative.at > 15_000) await collectAndEmit();
-        // collectAndEmit reports its own failures instead of throwing, so a
-        // failed refresh leaves an old tier behind. Never upload one: an hours-
-        // old tier has lower day totals than the CLI may already have sent.
-        // Without a fresh tier, runSync collects from disk itself.
-        const fresh = lastNative && Date.now() - lastNative.at <= 30_000 ? lastNative.tier : undefined;
         code = await runSync({
           env,
-          nativeOnly,
-          native: fresh,
-          proofMaxAgeMs: nativeOnly ? 10 * 60_000 : 0,
+          collect: async () => {
+            const usage = await collectUsage(full);
+            sentSlow = usage.slow;
+            return usage;
+          },
+          proofMaxAgeMs: full ? 0 : 10 * 60_000,
           print: (line) => lines.push(line),
           shouldSubmit: () => generation === syncCancelGeneration,
         });
+        if (code === 0 && sentSlow) uploadedSlow = sentSlow;
       } catch (err) {
         lines.push(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
         code = 1;
       }
       emit({ type: "syncResult", id, code, output: lines.join("\n") });
     });
-  };
-
-  // Slow tier first so the first snapshot already has the long tail when cheap.
-  // Cursor plan limits ride the same slow cadence (network call) — never on
-  // every FS event.
-  // Re-entrancy guard (like collectAndEmit): the slow tier is triggered from the
-  // initial call, the interval, AND the stdin "refresh" command, each taking up
-  // to ~25s. Without this, two overlapping runs let the slower one finish last
-  // and clobber the newer results (last-write-wins race).
-  let slowInFlight = false;
-  let slowPending = false;
-  const refreshSlow = async () => {
-    if (slowInFlight) {
-      slowPending = true;
-      return;
-    }
-    slowInFlight = true;
-    try {
-      try {
-        slow = await collectSlowTier(env);
-      } catch {
-        /* keep previous slow tier */
-      }
-      cursorLimits = reconcileCursorLimits(cursorLimits, await fetchCursorLimits(env));
-      void collectAndEmit();
-    } finally {
-      slowInFlight = false;
-      if (slowPending) {
-        slowPending = false;
-        void refreshSlow();
-      }
-    }
   };
 
   const watchers = new Map<string, FSWatcher>();
@@ -455,10 +422,10 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   const rl = createInterface({ input: process.stdin });
   rl.on("line", (line) => {
     try {
-      const message = JSON.parse(line) as { cmd?: string; id?: unknown; nativeOnly?: unknown };
+      const message = JSON.parse(line) as { cmd?: string; id?: unknown; full?: unknown };
       const cmd = message.cmd;
       if (cmd === "sync" && typeof message.id === "string") {
-        runInProcessSync(message.id, message.nativeOnly === true);
+        runInProcessSync(message.id, message.full === true);
       }
       else if (cmd === "cancelSync") {
         syncCancelGeneration += 1;
@@ -466,6 +433,7 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
       else if (cmd === "refresh") {
         refreshLimits(true);
         claudeState = "dirty";
+        forceCodex = true;
         void collectAndEmit();
         void refreshSlow();
       }
@@ -476,13 +444,10 @@ export async function runWatch(env: NodeJS.ProcessEnv = process.env): Promise<vo
   });
   rl.on("close", shutdown); // Swift died → don't linger as an orphan
 
-  // Native readers populate the UI immediately. The slower all-source tier
-  // enriches it in the background instead of holding first paint hostage to a
-  // slow parser or network timeout.
-  void refreshSlow();
+  // The native tier fills the UI immediately; the slow one adds the other tools
+  // right after, instead of holding first paint hostage to a slow parser.
   await collectAndEmit();
+  void refreshSlow();
   // Keep the process alive for watchers/timers.
   await new Promise(() => {});
 }
-
-export { ALERT_THRESHOLDS };

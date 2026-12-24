@@ -2,7 +2,7 @@
 # Build + sign dist/BurnBar.app (rubric item 7).
 #  1. bun-compile the sidecar
 #  2. xcodegen + xcodebuild Release (unsigned)
-#  3. copy sidecar + standalone ccusage into Contents/Resources
+#  3. copy sidecar + standalone ccusage and tokscale into Contents/Resources
 #  4. codesign inside-out with Developer ID + hardened runtime
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -33,31 +33,36 @@ RES="dist/BurnBar.app/Contents/Resources"
 mkdir -p "$RES"
 cp Resources/AppIcon.icns "$RES/AppIcon.icns"
 cp sidecar/dist/burnbar-sidecar.lipo "$RES/burnbar-sidecar"
-CCU_VERSION=$(node -p "require('./node_modules/ccusage/package.json').version")
-CCU_ARM="node_modules/@ccusage/ccusage-darwin-arm64/bin/ccusage"
-CCU_X64="node_modules/@ccusage/ccusage-darwin-x64/bin/ccusage"
-[[ -f "$CCU_ARM" ]] || { echo "ERROR: standalone ccusage ${CCU_VERSION} is missing its arm64 binary" >&2; exit 1; }
-[[ -f "$CCU_X64" ]] || { echo "ERROR: standalone ccusage ${CCU_VERSION} is missing its x64 binary" >&2; exit 1; }
-for arch in arm64 x64; do
-  version=$(node -p "require('./node_modules/@ccusage/ccusage-darwin-$arch/package.json').version")
-  [[ "$version" == "$CCU_VERSION" ]] || { echo "ccusage $arch version mismatch"; exit 1; }
-done
-lipo -create "$CCU_ARM" "$CCU_X64" -output "$RES/ccusage"
-chmod +x "$RES/ccusage"
+# bundle_reader <name> <npm platform package, without the arch>: one universal
+# binary from the two platform packages, at the exact version package.json pins.
+bundle_reader() {
+  local name="$1" package="$2" arch pinned version binaries=()
+  for arch in arm64 x64; do
+    pinned=$(node -p "require('./package.json').devDependencies['$package-$arch']")
+    version=$(node -p "require('./node_modules/$package-$arch/package.json').version")
+    [[ "$version" == "$pinned" ]] || { echo "ERROR: $name $arch is $version, expected $pinned" >&2; exit 1; }
+    binaries+=("node_modules/$package-$arch/bin/$name")
+  done
+  lipo -create "${binaries[@]}" -output "$RES/$name"
+  chmod +x "$RES/$name"
+}
+bundle_reader ccusage @ccusage/ccusage-darwin
+bundle_reader tokscale @tokscale/cli-darwin
 
 echo "==> architecture gate"
-for BIN in dist/BurnBar.app/Contents/MacOS/BurnBar "$RES/burnbar-sidecar" "$RES/ccusage"; do
+for BIN in dist/BurnBar.app/Contents/MacOS/BurnBar "$RES/burnbar-sidecar" "$RES/ccusage" "$RES/tokscale"; do
   lipo "$BIN" -verify_arch arm64 x86_64
 done
 
 echo "==> codesign"
 # Inside-out: nested executables/frameworks first, then the bundle.
-# The bun sidecar + ccusage JIT, so they carry the JIT entitlements; the app
-# itself is hardened-runtime clean. All with a secure timestamp for notarization.
+# The bun sidecar + ccusage JIT, so they carry the JIT entitlements; tokscale
+# and the app itself are hardened-runtime clean. All with a secure timestamp for notarization.
 SIDECAR_ENT="sidecar.entitlements"
 APP_ENT="BurnBar.entitlements"
 codesign --force --options runtime --timestamp --entitlements "$SIDECAR_ENT" --sign "$IDENTITY" "$RES/burnbar-sidecar"
 codesign --force --options runtime --timestamp --entitlements "$SIDECAR_ENT" --sign "$IDENTITY" "$RES/ccusage"
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$RES/tokscale"
 bash scripts/sign-embedded-code.sh dist/BurnBar.app "$IDENTITY"
 codesign --force --options runtime --timestamp --entitlements "$APP_ENT" --sign "$IDENTITY" dist/BurnBar.app
 

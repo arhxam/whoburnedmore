@@ -1,47 +1,38 @@
 /**
- * burnbar-sidecar — BurnBar's headless engine (bun single-file executable).
+ * burnbar-sidecar — the Mac app's headless engine (bun single-file executable).
  *
  * Commands:
- *   snapshot   one-shot: full collect (native + long tail), print Summary JSON
- *   limits     one-shot: print Limits JSON (codex rate limits from local logs,
- *              cursor plan usage best-effort over the network)
+ *   watch      long-running: NDJSON event stream, FSEvents-driven (see watch.ts).
+ *              This is what the app runs.
+ *   snapshot   one-shot: full collect, print Summary JSON
+ *   limits     one-shot: print Limits JSON (Codex from local logs, Cursor from
+ *              its dashboard API)
  *   sync       one-shot: collect + submit to whoburnedmore via the CLI's stored
- *              sign-in (~/.config/whoburnedmore/config.json). `--dry-run` prints
- *              row counts instead of submitting.
- *   watch      long-running: NDJSON event stream, FSEvents-driven (see watch.ts)
+ *              sign-in. `--dry-run` prints row counts instead of submitting.
  *   version    print version
  *
- * Env: BURNBAR_CCUSAGE (path to standalone ccusage binary), BURNBAR_CACHE_DIR,
- *      BURNBAR_DEBOUNCE_MS, BURNBAR_SLOW_INTERVAL_MS, plus the standard reader
- *      envs (CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME).
+ * Env: BURNBAR_CCUSAGE and BURNBAR_TOKSCALE (paths to the bundled binaries),
+ *      BURNBAR_CACHE_DIR, the BURNBAR_*_MS intervals in watch-policy.ts, plus the
+ *      standard reader envs (CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME).
  */
+import app from "../../package.json" with { type: "json" };
 import { readCodexLimits } from "./codex-limits.js";
-import { UtcUsage } from "./utc-usage.js";
-import { burnbarCacheDir, claudeSessionNames, collectNativeTier, collectSlowTier, mergeTiers, terminateCollectorProcesses } from "./collector.js";
+import { burnbarCacheDir, mergeTiers, terminateCollectorProcesses } from "./collector.js";
 import { fetchCursorLimits } from "./cursor-limits.js";
 import { summarize } from "./summarize.js";
-import { runSync } from "./sync.js";
+import { collectForSync, runSync } from "./sync.js";
+import { UtcUsage } from "./utc-usage.js";
 import { runWatch } from "./watch.js";
 
-const VERSION = "0.8.11";
-
 async function snapshot(): Promise<void> {
-  const [native, slow] = await Promise.all([
-    collectNativeTier(),
-    collectSlowTier().catch(() => null),
-  ]);
-  // Both tiers belong to this one-shot snapshot; the successful slow Codex read
-  // is newer than a potentially throttled fast-cache hit. Watch mode deliberately
-  // keeps the default because its native result is filesystem-event fresh.
-  const entries = mergeTiers(native, slow, { preferSlowCodex: true });
-  const toolsFound = [...new Set([...native.toolsFound, ...(slow?.toolsFound ?? [])])];
-  console.log(
-    JSON.stringify(
-      summarize(entries, toolsFound, native.partial, new Date(), slow?.sessions ?? [], claudeSessionNames(), new UtcUsage(burnbarCacheDir())),
-      null,
-      2,
-    ),
+  const { native, slow } = await collectForSync();
+  const summary = summarize(
+    mergeTiers(native, slow),
+    native.partial,
+    new Date(),
+    new UtcUsage(burnbarCacheDir()),
   );
+  console.log(JSON.stringify(summary, null, 2));
 }
 
 async function limits(): Promise<void> {
@@ -50,9 +41,8 @@ async function limits(): Promise<void> {
 }
 
 const cmd = process.argv[2] ?? "snapshot";
-// Swift can cancel a sync when the user disables uploads or quits. One-shot
-// helpers own their parser children just as watch mode does; otherwise those
-// children continue consuming CPU after their parent is gone.
+// One-shot commands own their parser children just as watch mode does; otherwise
+// those children continue consuming CPU after their parent is gone.
 if (cmd !== "watch") {
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.once(signal, () => {
@@ -70,17 +60,14 @@ switch (cmd) {
     await limits();
     break;
   case "sync":
-    await runSync({
-      dryRun: process.argv.includes("--dry-run"),
-      nativeOnly: process.argv.includes("--native-only"),
-    });
+    await runSync({ dryRun: process.argv.includes("--dry-run") });
     break;
   case "watch":
     await runWatch();
     break;
   case "version":
   case "--version":
-    console.log(VERSION);
+    console.log(app.version);
     break;
   default:
     console.error(`unknown command: ${cmd} (expected snapshot|limits|sync|watch|version)`);

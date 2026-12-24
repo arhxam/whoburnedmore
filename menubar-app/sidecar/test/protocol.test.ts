@@ -7,7 +7,6 @@ describe("protocol NDJSON round-trip", () => {
     const events: Event[] = [
       { type: "hello", version: "1", pid: 123 },
       { type: "heartbeat", ts: "2026-08-02T00:00:00Z" },
-      { type: "alert", kind: "threshold", provider: "codex", level: 80, percent: 83 },
       { type: "status", collecting: false, lastFullCollectAt: null },
     ];
     for (const e of events) {

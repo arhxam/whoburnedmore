@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -7,16 +7,25 @@ import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const read = (relativePath) => readFile(path.join(root, relativePath), "utf8");
+const swiftSources = async () =>
+  (await readdir(path.join(root, "Sources"), { recursive: true }))
+    .filter((name) => name.endsWith(".swift"))
+    .map((name) => path.join("Sources", name));
 
-test("real native clients and sidecar advertise the prepared bundle version", async () => {
+test("the app and the sidecar report the same version", async () => {
   const project = await read("project.yml");
   const version = project.match(/MARKETING_VERSION: "([^"]+)"/)?.[1];
   assert.ok(version, "project marketing version must be present");
-  for (const file of ["Sources/BurnBar/WbmClient.swift", "Sources/BurnBar/DeviceFlow.swift"]) {
-    assert.ok((await read(file)).includes(`"burnbar/${version}"`), `${file} has a stale User-Agent`);
+  // The app reads its version from the bundle and the sidecar from package.json,
+  // so project.yml and package.json are the only places a release has to change.
+  assert.equal(JSON.parse(await read("package.json")).version, version);
+  assert.equal(project.match(/CFBundleShortVersionString: "([^"]+)"/)?.[1], version);
+  for (const file of await swiftSources()) {
+    assert.doesNotMatch(await read(file), /burnbar\/\d/, `${file} hard-codes a version`);
   }
-  assert.ok((await read("sidecar/src/main.ts")).includes(`const VERSION = "${version}";`));
-  assert.ok((await read("sidecar/src/sync.ts")).includes(`const SIDECAR_CLI_VERSION = "burnbar-${version}";`));
+  for (const file of ["sidecar/src/main.ts", "sidecar/src/sync.ts"]) {
+    assert.match(await read(file), /import app from "\.\.\/\.\.\/package\.json"/);
+  }
 });
 
 test("publishes whoburnedmore while preserving the installed-app identity", async () => {
@@ -42,17 +51,8 @@ test("publishes whoburnedmore while preserving the installed-app identity", asyn
 });
 
 test("removes the retired BurnBar name from user-visible Swift strings", async () => {
-  const publicFiles = [
-    "Sources/BurnBar/DebugWindow.swift",
-    "Sources/BurnBar/IslandSurfaceView.swift",
-    "Sources/BurnBar/OnboardingWindow.swift",
-    "Sources/BurnBar/PopoverView.swift",
-    "Sources/BurnBar/SettingsWindow.swift",
-    "Sources/BurnBar/StatusItemController.swift",
-    "Sources/BurnBarCore/UpdatePreferences.swift",
-  ];
-
-  for (const file of publicFiles) {
+  const visible = /View|Window|StatusItem|Notifier|AppModel|SettingsStore|UsageLimits/;
+  for (const file of (await swiftSources()).filter((name) => visible.test(name))) {
     const source = await read(file);
     const oldPublicStrings = source.match(/"[^"\n]*BurnBar[^"\n]*"/g) ?? [];
     assert.deepEqual(oldPublicStrings, [], `${file} still exposes ${oldPublicStrings.join(", ")}`);

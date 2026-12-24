@@ -4,7 +4,7 @@ import XCTest
 final class ModelsTests: XCTestCase {
     func testSidecarEventParsing() {
         let snapshot = """
-        {"type":"snapshot","summary":{"generatedAt":"2026-08-02T00:00:00Z","today":{"totalTokens":100,"costUSD":1.5},"week":{"totalTokens":700,"costUSD":9},"days":[{"date":"2026-08-02","tokens":100,"costUSD":1.5}],"byToolToday":[{"tool":"claude","tokens":100,"costUSD":1.5}],"byTool14d":[],"topModelsToday":[],"toolsFound":["claude"],"partial":false}}
+        {"type":"snapshot","summary":{"generatedAt":"2026-08-02T00:00:00Z","today":{"totalTokens":100,"costUSD":1.5},"days":[{"date":"2026-08-02","tokens":100,"costUSD":1.5}],"byToolToday":[{"tool":"claude","tokens":100,"costUSD":1.5}],"partial":false}}
         """
         guard case .snapshot(let s)? = SidecarEvent.parse(line: snapshot) else {
             return XCTFail("snapshot did not parse")
@@ -19,13 +19,6 @@ final class ModelsTests: XCTestCase {
             return XCTFail("limits did not parse")
         }
         XCTAssertEqual(l.codex.primary?.usedPercent, 62.5)
-
-        guard case .alert(let kind, let provider, let level, let percent)? =
-            SidecarEvent.parse(line: #"{"type":"alert","kind":"threshold","provider":"codex","level":80,"percent":83}"#)
-        else { return XCTFail("alert did not parse") }
-        XCTAssertEqual([kind, provider], ["threshold", "codex"])
-        XCTAssertEqual(level, 80)
-        XCTAssertEqual(percent, 83)
 
         XCTAssertNil(SidecarEvent.parse(line: ""))
         XCTAssertNil(SidecarEvent.parse(line: "garbage {"))
@@ -63,101 +56,34 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(ClaudeUsage.decode(from: Data("not json".utf8)))
     }
 
-    func testWbmProfileDecoding() {
-        let json = #"{"rank":12,"dailyRank":3,"weeklyRank":7,"totals":{"totalTokens":123456},"extra":true}"#
-        let p = WbmProfile.decode(handle: "arhamamiin", data: Data(json.utf8))
-        XCTAssertEqual(p?.rank, 12)
-        XCTAssertEqual(p?.dailyRank, 3)
-        XCTAssertEqual(p?.totalTokens, 123_456)
-        XCTAssertNil(WbmProfile.decode(handle: "x", data: Data("[]".utf8)))
+    func testLeaderboardDecodesTheLiveResponse() throws {
+        let json = #"{"period":"today","generatedAt":"2026-12-24T17:00:00.000Z","rows":[{"rank":1,"handle":"Ada","displayName":"Ada","totalTokens":900,"todayTokens":90}],"extra":true}"#
+        let board = try XCTUnwrap(Leaderboard.decode(data: Data(json.utf8)))
+        XCTAssertEqual(board.rows, [LeaderboardRow(rank: 1, handle: "Ada", todayTokens: 90)])
+        XCTAssertEqual(board.generatedAt, "2026-12-24T17:00:00.000Z")
+        XCTAssertNil(Leaderboard.decode(data: Data("[]".utf8)))
     }
 
-    func testWbmLeaderboardDecodingAndContext() {
-        let rows = (1...15).map { rank in
-            """
-            {"rank":\(rank),"handle":"person-\(rank)","displayName":"Person \(rank)","totalTokens":\(rank * 1_000_000),"todayTokens":\(rank == 7 ? 9_000_000 : rank * 10_000)}
-            """
-        }.joined(separator: ",")
-        let json = "{\"period\":\"all\",\"rows\":[\(rows)],\"extra\":true}"
-
-        let board = WbmLeaderboard.decode(data: Data(json.utf8))
-        XCTAssertEqual(board?.period, "all")
-        XCTAssertEqual(board?.rows.first?.displayName, "Person 1")
-        XCTAssertEqual(board?.rows.first?.tokens, 1_000_000)
-        XCTAssertEqual(board?.dailyLeader?.rank, 7)
-        XCTAssertEqual(board?.dailyLeader?.todayTokens, 9_000_000)
-        XCTAssertEqual(
-            board?.context(for: "person-12").map(\.rank),
-            [1, 2, 11, 12, 13]
-        )
+    func testLeaderboardShowsTheTopTwoAndTheNearestPeople() {
+        let board = Leaderboard(rows: (1...15).map { LeaderboardRow(rank: $0, handle: "p\($0)", todayTokens: 100 - $0) })
+        XCTAssertEqual(board.context(for: "P12").map(\.rank), [1, 2, 11, 12, 13])
+        XCTAssertEqual(board.context(for: "p15").map(\.rank), [1, 2, 13, 14, 15])
+        XCTAssertEqual(board.context(for: "p1").map(\.rank), [1, 2, 3, 4, 5])
+        XCTAssertEqual(board.context(for: "missing").map(\.rank), [1, 2, 3, 4, 5])
+        XCTAssertEqual(Leaderboard(rows: []).context(for: "p1"), [])
     }
 
-    func testWbmLeaderboardContextDeduplicatesAndBackfillsNearTheTop() {
-        var rows = (1...8).map {
-            WbmLeaderboardEntry(rank: $0, handle: "person-\($0)", displayName: "Person \($0)", tokens: $0 * 100, todayTokens: $0)
-        }
-        rows.append(WbmLeaderboardEntry(rank: 4, handle: "PERSON-4", displayName: "Duplicate", tokens: 1, todayTokens: 1))
-        let board = WbmLeaderboard(period: "all", rows: rows)
-
-        let context = board.context(for: "person-4")
-        XCTAssertEqual(context.map(\.rank), [1, 2, 3, 4, 5])
-        XCTAssertEqual(Set(context.map { $0.handle.lowercased() }).count, context.count)
-        XCTAssertEqual(context.count, 5)
+    func testLeaderboardIgnoresDuplicateHandles() {
+        let rows = [(1, "a"), (2, "b"), (2, "B"), (3, "c")].map { LeaderboardRow(rank: $0.0, handle: $0.1, todayTokens: 1) }
+        XCTAssertEqual(Leaderboard(rows: rows).context(for: "c").map(\.rank), [1, 2, 3])
     }
 
-    func testWbmLeaderboardContextFallsBackToTopFiveWhenPersonIsMissingToday() {
-        let board = WbmLeaderboard(
-            period: "today",
-            rows: (1...8).map {
-                WbmLeaderboardEntry(rank: $0, handle: "person-\($0)", displayName: "Person \($0)", tokens: $0 * 100, todayTokens: $0)
-            }
-        )
-
-        XCTAssertEqual(board.context(for: "not-listed").map(\.rank), [1, 2, 3, 4, 5])
-        XCTAssertEqual(board.context(for: "person-8", maxRows: 4).map(\.rank), [1, 2, 7, 8])
-    }
-
-    func testWbmProfileCanAttachLeaderboardContextWithoutChangingProfileTotals() {
-        let profile = WbmProfile(handle: "me", rank: 12, dailyRank: 4, weeklyRank: 7, totalTokens: 123_456)
-        let context = [
-            WbmLeaderboardEntry(rank: 1, handle: "leader", displayName: "Leader", tokens: 9_000, todayTokens: 700),
-            WbmLeaderboardEntry(rank: 4, handle: "me", displayName: "Me", tokens: 4_000, todayTokens: 400),
-        ]
-
-        let enriched = profile.withLeaderboardContext(context, dailyLeader: context[0])
-        XCTAssertEqual(enriched.rank, 12)
-        XCTAssertEqual(enriched.dailyRank, 4)
-        XCTAssertEqual(enriched.totalTokens, 123_456)
-        XCTAssertEqual(enriched.leaderboardContext, context)
-        XCTAssertEqual(enriched.dailyLeader, context[0])
-    }
-
-    func testOvertakeRequiresSameAccountAndUtcDay() throws {
-        let data = Data(#"{"period":"today","generatedAt":"2026-12-14T23:59:00.000Z","rows":[]}"#.utf8)
-        let board = try XCTUnwrap(WbmLeaderboard.decode(data: data))
-        func profile(_ rank: Int, _ timestamp: String?, handle: String = "me") -> WbmProfile {
-            WbmProfile(handle: handle, rank: 50, dailyRank: rank, weeklyRank: 9, totalTokens: 123)
-                .withLeaderboardContext([], dailyLeader: nil, generatedAt: timestamp)
-        }
-        let prior = profile(2, board.generatedAt)
-        let later = "2026-12-14T23:59:30.000Z"
-        XCTAssertTrue(profile(3, later).wasOvertaken(since: prior))
-        XCTAssertFalse(profile(3, "2026-12-15T00:00:00.000Z").wasOvertaken(since: prior))
-        XCTAssertFalse(profile(3, later, handle: "other").wasOvertaken(since: prior))
-        XCTAssertFalse(profile(3, nil).wasOvertaken(since: prior))
-        XCTAssertFalse(profile(3, board.generatedAt).wasOvertaken(since: prior))
-    }
-
-    func testAlertEdgeMirrorsSidecarSemantics() {
-        var edge = AlertEdge()
-        XCTAssertTrue(edge.feed(92).isEmpty) // first sample: no edge
-        let up = edge.feed(96)
-        XCTAssertEqual(up.count, 1) // 92→96 crosses only 95
-        XCTAssertEqual(up.first?.level, 95)
-        let reset = edge.feed(2)
-        XCTAssertEqual(reset.first?.kind, "reset")
-        let reclimb = edge.feed(85)
-        XCTAssertEqual(reclimb.first?.level, 80) // re-armed after reset
-        XCTAssertTrue(edge.feed(nil).isEmpty)
+    func testStandingUsesTodaysRankAndWorksWithoutTheBoard() throws {
+        let profile = Data(#"{"rank":12,"dailyRank":3,"weeklyRank":7}"#.utf8)
+        let alone = try XCTUnwrap(Standing(handle: "me", profile: profile, board: nil))
+        XCTAssertEqual(alone.rank, 3)
+        XCTAssertEqual(alone.rows, [])
+        XCTAssertNil(try XCTUnwrap(Standing(handle: "me", profile: Data(#"{"rank":12,"dailyRank":null}"#.utf8), board: nil)).rank)
+        XCTAssertNil(Standing(handle: "me", profile: Data("[]".utf8), board: nil))
     }
 }
