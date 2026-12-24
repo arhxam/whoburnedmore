@@ -47,7 +47,7 @@ import {
   type SlowTier,
 } from "./collector.js";
 
-const SIDECAR_CLI_VERSION = "burnbar-0.8.9";
+const SIDECAR_CLI_VERSION = "burnbar-0.8.10";
 
 function syncConfig(env: NodeJS.ProcessEnv) {
   return loadConfig(env.WHOBURNEDMORE_CONFIG_DIR);
