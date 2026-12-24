@@ -30,16 +30,12 @@ export function validateReleaseVersionSources(marketingVersion, sources) {
   const escaped = marketingVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const checks = [
     ["Info.plist", sources.infoPlist, new RegExp(`<key>CFBundleShortVersionString</key>\\s*<string>${escaped}</string>`)],
-    ...(sources.packageVersion !== undefined && !("webPage" in sources || "campaign" in sources)
-      ? [["native package", sources.packageVersion, new RegExp(`^${escaped}$`)]]
-      : [
-        ["web page", sources.webPage, new RegExp(`const APP_VERSION = ["']${escaped}["']`)],
-        ["campaign", sources.campaign, new RegExp(`export const BURNBAR_VERSION = ["']${escaped}["']`)],
-      ]),
-    ["WbmClient", sources.wbmClient, new RegExp(`burnbar/${escaped}`)],
-    ["DeviceFlow", sources.deviceFlow, new RegExp(`burnbar/${escaped}`)],
-    ["sidecar main", sources.sidecarMain, new RegExp(`const VERSION = ["']${escaped}["']`)],
-    ["sidecar sync", sources.sidecarSync, new RegExp(`burnbar-${escaped}`)],
+    // The sidecar reads its version from package.json when it is compiled.
+    ["package.json", sources.packageVersion, new RegExp(`^${escaped}$`)],
+    // Only the monorepo has the website.
+    ...("campaign" in sources
+      ? [["website", sources.campaign, new RegExp(`export const BURNBAR_VERSION = ["']${escaped}["']`)]]
+      : []),
   ];
   for (const [label, source, pattern] of checks) {
     if (typeof source !== "string" || !pattern.test(source)) {

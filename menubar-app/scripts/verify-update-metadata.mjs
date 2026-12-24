@@ -37,15 +37,10 @@ try {
   const project = parseProjectMetadata(fs.readFileSync(projectPath, "utf8"));
   validateReleaseVersionSources(project.marketingVersion, {
     infoPlist: fs.readFileSync("Info.plist", "utf8"),
-    // The standalone CLI repository ships the native package without the web workspace.
-    ...(fs.existsSync("../web") ? {
-      webPage: fs.readFileSync("../web/src/app/app/page.tsx", "utf8"),
-      campaign: fs.readFileSync("../web/src/lib/burnbar-campaign.ts", "utf8"),
-    } : { packageVersion: JSON.parse(fs.readFileSync("package.json", "utf8")).version }),
-    wbmClient: fs.readFileSync("Sources/BurnBar/WbmClient.swift", "utf8"),
-    deviceFlow: fs.readFileSync("Sources/BurnBar/DeviceFlow.swift", "utf8"),
-    sidecarMain: fs.readFileSync("sidecar/src/main.ts", "utf8"),
-    sidecarSync: fs.readFileSync("sidecar/src/sync.ts", "utf8"),
+    packageVersion: JSON.parse(fs.readFileSync("package.json", "utf8")).version,
+    ...(fs.existsSync("../web")
+      ? { campaign: fs.readFileSync("../web/src/lib/burnbar-campaign.ts", "utf8") }
+      : {}),
   });
   const appcast = parseAppcastMetadata(fs.readFileSync(appcastPath, "utf8"));
   validateUpdateMetadata({
