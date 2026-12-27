@@ -33,8 +33,9 @@ const MAX_FILES = 20_000;
  */
 export const TIME_BUDGET_MS = NATIVE_READ_BUDGET_MS;
 /** Bump when the per-file attribution parse/rollup shape changes — invalidates
- *  the persistent per-file cache (loadCache drops a mismatched version). */
-export const ATTRIBUTION_CACHE_VERSION = 2;
+ *  the persistent per-file cache (loadCache drops a mismatched version).
+ *  Version 3 re-parses Codex rollouts so MCP calls pick up `payload.namespace`. */
+export const ATTRIBUTION_CACHE_VERSION = 3;
 const MAX_STATS = 300;
 
 /**
@@ -458,6 +459,22 @@ export function createCodexContext(): CodexContext {
 }
 
 /**
+ * Canonical Codex tool name for attribution. Claude Code already records MCP
+ * tools as `mcp__<server>__<tool>`; Codex instead splits that into
+ * `payload.namespace` (`mcp__<server>`) and a bare `payload.name`. Rebuild the
+ * canonical name once so the MCP Tools panel can group the call. Names that
+ * already start with `mcp__` or `${namespace}__` are left alone (no double
+ * prefix). Non-MCP namespaces, missing/empty/non-string namespaces, and calls
+ * without a namespace keep the bare name.
+ */
+export function attributedCodexToolName(name: string, namespace: unknown): string {
+  const ns = typeof namespace === "string" ? namespace.trim() : "";
+  if (!ns.startsWith("mcp__") || ns === "mcp__") return name;
+  if (name.startsWith("mcp__") || name.startsWith(`${ns}__`)) return name;
+  return `${ns}__${name}`.slice(0, 128);
+}
+
+/**
  * Fold one Codex rollout record into the accumulator. Codex writes a JSONL
  * "rollout" per session: `response_item` payloads of type `function_call` (or
  * `custom_tool_call` / `local_shell_call`) are tool calls (MCP tools keep their
@@ -492,8 +509,9 @@ export function processCodexRecord(
         : ptype === "local_shell_call"
           ? "local_shell"
           : "";
-    const name = raw.slice(0, 128);
-    if (!name) return;
+    const bare = raw.slice(0, 128);
+    if (!bare) return;
+    const name = attributedCodexToolName(bare, pl.namespace);
     const id = typeof pl.call_id === "string" ? pl.call_id : undefined;
     ctx.pending.push({ name, id });
     const t = acc.tools.get(name) ?? { count: 0, errors: 0, tokens: 0 };
