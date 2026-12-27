@@ -34,8 +34,9 @@ const MAX_FILES = 20_000;
 export const TIME_BUDGET_MS = NATIVE_READ_BUDGET_MS;
 /** Bump when the per-file attribution parse/rollup shape changes — invalidates
  *  the persistent per-file cache (loadCache drops a mismatched version).
- *  Version 3 re-parses Codex rollouts so MCP calls pick up `payload.namespace`. */
-export const ATTRIBUTION_CACHE_VERSION = 3;
+ *  Keep separate provider versions: an unrelated Claude cache stays warm. */
+export const ATTRIBUTION_CACHE_VERSION = 2;
+export const CODEX_ATTRIBUTION_CACHE_VERSION = 3;
 const MAX_STATS = 300;
 
 /**
@@ -462,16 +463,16 @@ export function createCodexContext(): CodexContext {
  * Canonical Codex tool name for attribution. Claude Code already records MCP
  * tools as `mcp__<server>__<tool>`; Codex instead splits that into
  * `payload.namespace` (`mcp__<server>`) and a bare `payload.name`. Rebuild the
- * canonical name once so the MCP Tools panel can group the call. Names that
- * already start with `mcp__` or `${namespace}__` are left alone (no double
- * prefix). Non-MCP namespaces, missing/empty/non-string namespaces, and calls
- * without a namespace keep the bare name.
+ * canonical name once so the MCP Tools panel can group the call. Names that already start with `mcp__` are left alone (no double prefix).
+ * Missing, invalid or overlong namespaces keep the bare name rather than
+ * creating a misleading or truncated MCP identifier.
  */
 export function attributedCodexToolName(name: string, namespace: unknown): string {
   const ns = typeof namespace === "string" ? namespace.trim() : "";
-  if (!ns.startsWith("mcp__") || ns === "mcp__") return name;
-  if (name.startsWith("mcp__") || name.startsWith(`${ns}__`)) return name;
-  return `${ns}__${name}`.slice(0, 128);
+  if (!/^mcp__[A-Za-z0-9_-]+$/.test(ns) || !/^[A-Za-z0-9_-]+$/.test(name)) return name;
+  if (name.startsWith("mcp__")) return name;
+  const qualified = `${ns}__${name}`;
+  return qualified.length <= 128 ? qualified : name;
 }
 
 /**
@@ -810,7 +811,7 @@ export async function collectAttribution(
       const res = await readFilesWithCache<AttrFileAgg>({
         files: codexFiles,
         cachePath: nativeCachePath("attribution-codex", env),
-        version: ATTRIBUTION_CACHE_VERSION,
+        version: CODEX_ATTRIBUTION_CACHE_VERSION,
         parseFile: parseCodexAttrFile,
         streamFile: (path, stopAt) => streamAttrFile(path, "codex", stopAt),
         streamOversizedOnly: true,

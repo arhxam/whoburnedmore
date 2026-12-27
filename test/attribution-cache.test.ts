@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ATTRIBUTION_CACHE_VERSION,
+  CODEX_ATTRIBUTION_CACHE_VERSION,
   TIME_BUDGET_MS,
   parseClaudeAttrFile,
   parseCodexAttrFile,
@@ -42,7 +43,8 @@ describe("attribution scan — budget", () => {
 
 describe("attribution scan — persistent per-file cache", () => {
   it("invalidates caches created before Codex MCP namespace attribution", () => {
-    expect(ATTRIBUTION_CACHE_VERSION).toBe(3);
+    expect(ATTRIBUTION_CACHE_VERSION).toBe(2);
+    expect(CODEX_ATTRIBUTION_CACHE_VERSION).toBe(3);
   });
 
   it("re-parses a Codex MCP rollout when the cache version is stale", async () => {
@@ -79,7 +81,7 @@ describe("attribution scan — persistent per-file cache", () => {
       const stale = await readFilesWithCache({
         files: [f],
         cachePath,
-        version: ATTRIBUTION_CACHE_VERSION - 1,
+        version: CODEX_ATTRIBUTION_CACHE_VERSION - 1,
         parseFile: parse,
         deadline: Date.now() + 5000,
       });
@@ -89,7 +91,7 @@ describe("attribution scan — persistent per-file cache", () => {
       const fresh = await readFilesWithCache({
         files: [f],
         cachePath,
-        version: ATTRIBUTION_CACHE_VERSION,
+        version: CODEX_ATTRIBUTION_CACHE_VERSION,
         parseFile: parse,
         deadline: Date.now() + 5000,
       });
