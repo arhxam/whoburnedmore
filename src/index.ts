@@ -125,7 +125,7 @@ function showLocalDashboard(payload: SubmitPayload): void {
   const dir = defaultConfigDir();
   const file = writeLocalDashboard(
     dir,
-    renderDashboardHtml(payload.entries, new Date(), { webBaseUrl: webBase() }),
+    renderDashboardHtml(payload.entries, new Date(), { webBaseUrl: webBase() }, payload),
   );
   // Build a proper file URL (pathToFileURL emits file:///C:/… on Windows —
   // string-concatenating `file://${path}` yields an invalid file://C:\… URL
