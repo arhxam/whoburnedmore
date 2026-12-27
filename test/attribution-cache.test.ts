@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ATTRIBUTION_CACHE_VERSION,
+  CODEX_ATTRIBUTION_CACHE_VERSION,
   TIME_BUDGET_MS,
   parseClaudeAttrFile,
+  parseCodexAttrFile,
 } from "../src/attribution.js";
 import { NATIVE_READ_BUDGET_MS } from "../src/native/claude.js";
 import { readFilesWithCache } from "../src/native/file-cache.js";
@@ -40,6 +42,69 @@ describe("attribution scan — budget", () => {
 });
 
 describe("attribution scan — persistent per-file cache", () => {
+  it("invalidates caches created before Codex MCP namespace attribution", () => {
+    expect(ATTRIBUTION_CACHE_VERSION).toBe(2);
+    expect(CODEX_ATTRIBUTION_CACHE_VERSION).toBe(3);
+  });
+
+  it("re-parses a Codex MCP rollout when the cache version is stale", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "wbm-attrcache-codex-"));
+    try {
+      const f = join(dir, "rollout.jsonl");
+      const content =
+        [
+          JSON.stringify({
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              name: "js",
+              namespace: "mcp__cua_repl",
+              call_id: "c1",
+            },
+          }),
+          JSON.stringify({
+            type: "event_msg",
+            payload: {
+              type: "token_count",
+              info: { last_token_usage: { total_tokens: 200 } },
+            },
+          }),
+        ].join("\n") + "\n";
+      await writeFile(f, content);
+      const cachePath = join(dir, "cache.json");
+      let parses = 0;
+      const parse = (text: string) => {
+        parses += 1;
+        return parseCodexAttrFile(text);
+      };
+
+      const stale = await readFilesWithCache({
+        files: [f],
+        cachePath,
+        version: CODEX_ATTRIBUTION_CACHE_VERSION - 1,
+        parseFile: parse,
+        deadline: Date.now() + 5000,
+      });
+      expect(stale.filesRead).toBe(1);
+      expect(parses).toBe(1);
+
+      const fresh = await readFilesWithCache({
+        files: [f],
+        cachePath,
+        version: CODEX_ATTRIBUTION_CACHE_VERSION,
+        parseFile: parse,
+        deadline: Date.now() + 5000,
+      });
+      expect(fresh.filesRead).toBe(1);
+      expect(parses).toBe(2);
+      expect(fresh.itemsByFile![0][0].tools).toEqual([
+        ["mcp__cua_repl__js", 1, 0, 200],
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a cache hit returns the stored parse without re-reading the file", async () => {
     const dir = await mkdtemp(join(tmpdir(), "wbm-attrcache-"));
     try {

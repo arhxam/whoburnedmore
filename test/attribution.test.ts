@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, it, expect } from "vitest";
 import {
   accumulatorToResult,
+  attributedCodexToolName,
   collectAttribution,
   countRecord,
   createAccumulator,
@@ -251,6 +252,92 @@ describe("processCodexRecord — Codex rollout attribution", () => {
     const { tools, agent } = accumulatorToResult(acc);
     expect(tools.length).toBe(0);
     expect(agent.totalTokens).toBe(0);
+  });
+
+  const tokenCount = (total: number) => ({
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: { last_token_usage: { total_tokens: total } },
+    },
+  });
+
+  it("attributes a Codex MCP function_call under mcp__server__tool once", () => {
+    const acc = createAccumulator();
+    const ctx = createCodexContext();
+    processCodexRecord(
+      {
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "js",
+          namespace: "mcp__cua_repl",
+          call_id: "c1",
+        },
+      },
+      acc,
+      ctx,
+    );
+    processCodexRecord(tokenCount(200), acc, ctx);
+    const { tools } = accumulatorToResult(acc);
+    expect(tools).toEqual([
+      { name: "mcp__cua_repl__js", count: 1, tokens: 200 },
+    ]);
+    expect(tools.find((t) => t.name === "js")).toBeUndefined();
+  });
+
+  it("keeps non-MCP Codex tool names unchanged", () => {
+    const acc = createAccumulator();
+    const ctx = createCodexContext();
+    const calls: Array<Record<string, unknown>> = [
+      { type: "function_call", name: "exec", call_id: "c1" },
+      { type: "custom_tool_call", name: "apply_patch", call_id: "c2" },
+      { type: "function_call", name: "sleep", namespace: "clock", call_id: "c3" },
+      {
+        type: "function_call",
+        name: "mcp__github__search_code",
+        namespace: "mcp__github",
+        call_id: "c4",
+      },
+      { type: "function_call", name: "exec_command", namespace: "", call_id: "c5" },
+      { type: "function_call", name: "shell", namespace: 12, call_id: "c6" },
+    ];
+    for (const payload of calls) {
+      processCodexRecord({ type: "response_item", payload }, acc, ctx);
+    }
+    processCodexRecord(tokenCount(600), acc, ctx);
+    const { tools } = accumulatorToResult(acc);
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    expect(Object.keys(byName).sort()).toEqual([
+      "apply_patch",
+      "exec",
+      "exec_command",
+      "mcp__github__search_code",
+      "shell",
+      "sleep",
+    ]);
+    for (const name of Object.keys(byName)) {
+      expect(byName[name]).toMatchObject({ count: 1, tokens: 100 });
+    }
+    expect(tools.reduce((sum, t) => sum + t.count, 0)).toBe(6);
+    expect(tools.reduce((sum, t) => sum + (t.tokens ?? 0), 0)).toBe(600);
+  });
+});
+
+describe("attributedCodexToolName", () => {
+  it("rebuilds mcp__server__tool and avoids double-prefixing", () => {
+    expect(attributedCodexToolName("js", "mcp__cua_repl")).toBe("mcp__cua_repl__js");
+    expect(attributedCodexToolName("mcp__cua_repl__js", "mcp__cua_repl")).toBe(
+      "mcp__cua_repl__js",
+    );
+    expect(attributedCodexToolName("mcp__cua_repl__js", "mcp__other")).toBe(
+      "mcp__cua_repl__js",
+    );
+    expect(attributedCodexToolName("sleep", "clock")).toBe("sleep");
+    expect(attributedCodexToolName("exec", undefined)).toBe("exec");
+    expect(attributedCodexToolName("exec", "")).toBe("exec");
+    expect(attributedCodexToolName("exec", "   ")).toBe("exec");
+    expect(attributedCodexToolName("exec", null)).toBe("exec");
   });
 });
 
