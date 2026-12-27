@@ -139,6 +139,32 @@ function providerRank(provider: unknown): number {
 }
 
 /**
+ * Resolve one raw LiteLLM entry, following `alias_of` links. LiteLLM models a
+ * renamed model as a bare `{ "alias_of": "<target key>" }` row with no rates
+ * of its own (e.g. `gemini/gemini-4-helium` → `gemini/gemini-helium`).
+ * Reading only the top-level fields drops those rows and the alias prices at
+ * $0. Returns null when the target is missing, unpriced, or circular.
+ */
+function resolveRawPricing(
+  raw: Record<string, unknown>,
+  key: string,
+  seen: Set<string>,
+): Record<string, unknown> | null {
+  const v = raw[key];
+  if (!v || typeof v !== "object") return null;
+  const m = v as Record<string, unknown>;
+  const hasOwnRates =
+    m.input_cost_per_token !== undefined || m.output_cost_per_token !== undefined;
+  if (hasOwnRates) return m;
+  const alias = typeof m.alias_of === "string" ? m.alias_of : null;
+  if (!alias || seen.has(key) || seen.has(alias)) return null;
+  seen.add(key);
+  const target = resolveRawPricing(raw, alias, seen);
+  // Target supplies mode/provider/rates; the alias row keeps anything it owns.
+  return target ? { ...target, ...m } : null;
+}
+
+/**
  * Transform raw LiteLLM JSON into our compact table. Mirrors the build-time
  * transform in scripts/gen-pricing.mjs, minus the provider filter — at runtime
  * a bigger merged table only costs memory, and dropping the filter means a
@@ -153,11 +179,13 @@ function providerRank(provider: unknown): number {
 export function litellmToTable(raw: unknown): Record<string, PriceRow> {
   const out: Record<string, PriceRow> = {};
   if (!raw || typeof raw !== "object") return out;
+  const rawMap = raw as Record<string, unknown>;
   /** Winner metadata per slot, for conflict resolution. */
   const meta = new Map<string, { rank: number; canonical: boolean }>();
-  for (const [key, v] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [key, v] of Object.entries(rawMap)) {
     if (key === "sample_spec" || !v || typeof v !== "object") continue;
-    const m = v as Record<string, unknown>;
+    const m = resolveRawPricing(rawMap, key, new Set());
+    if (!m) continue;
     if (!LITELLM_MODES.has(String(m.mode))) continue;
     const input = perM(m.input_cost_per_token);
     const output = perM(m.output_cost_per_token);
