@@ -1,4 +1,4 @@
-import { entryTotalTokens, toolDisplayName, type DailyUsageEntry } from "./shared.js";
+import { entryTotalTokens, toolDisplayName, type DailyUsageEntry, type SubmitPayload, type ToolStat, type SkillStat } from "./shared.js";
 import { join } from "node:path";
 import { formatTokens, formatUSD } from "./output.js";
 import { writePrivateFileAtomic } from "./safe-local-file.js";
@@ -36,6 +36,33 @@ function esc(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
+type LocalAttribution = Pick<SubmitPayload, "tools" | "skills" | "agent" | "attributionComplete">;
+
+function attributionTable(title: string, rows: Array<ToolStat | SkillStat>, empty: string): string {
+  const body = rows.map((row) =>
+    `<tr><td class="mono">${esc(row.name)}</td><td class="num">${esc(row.count.toLocaleString("en-US"))}</td><td class="num">${row.tokens === undefined ? "—" : esc(formatTokens(row.tokens))}</td></tr>`,
+  ).join("");
+  return `<div class="panel attribution"><h2>${esc(title)}</h2><table>
+    <thead><tr><th>name</th><th class="num">count</th><th class="num">attributed tokens</th></tr></thead>
+    <tbody>${body || `<tr><td colspan="3">${esc(empty)}</td></tr>`}</tbody></table></div>`;
+}
+
+function renderAttribution(data: LocalAttribution): string {
+  const tools = data.tools ?? [];
+  const agent = data.agent;
+  const validAgent = agent && agent.totalTokens > 0 && agent.subagentTokens <= agent.totalTokens ? agent : undefined;
+  const share = validAgent
+    ? `${Math.round(100 * validAgent.subagentTokens / validAgent.totalTokens)}%`
+    : "Not available";
+  return `<div class="panel attribution"><h2>local attribution</h2>
+    <p class="sub">Recorded local transcript usage only, not all provider or cloud activity. Tool and skill token attribution is not additional burn. ${data.attributionComplete === true ? "" : "Attribution may be incomplete."}</p>
+    <h3>subagent share</h3><p>${esc(share)}${validAgent ? ` of recorded transcript tokens (${esc(formatTokens(validAgent.subagentTokens))} / ${esc(formatTokens(validAgent.totalTokens))})` : ""}</p>
+  </div>
+  ${attributionTable("tool calls", tools.filter((t) => !t.name.startsWith("mcp__")), "No tool calls recorded")}
+  ${attributionTable("MCP tools", tools.filter((t) => t.name.startsWith("mcp__")), "No MCP tool calls recorded")}
+  ${attributionTable("skills", data.skills ?? [], "No skill usage recorded")}`;
+}
+
 interface Agg {
   tokens: number;
   cost: number;
@@ -56,6 +83,7 @@ export function renderDashboardHtml(
   entries: DailyUsageEntry[],
   generatedAt: Date = new Date(),
   connect?: ConnectOptions,
+  attribution?: LocalAttribution,
 ): string {
   // Entries are bucketed by the user's LOCAL calendar day, so "today" and the
   // chart must be too (toISOString() is UTC: wrong on either side of midnight UTC).
@@ -224,6 +252,8 @@ export function renderDashboardHtml(
   th { color: #a8a29e; font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
   td.num { text-align: right; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
   td.mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  .attribution td.mono { overflow-wrap: anywhere; }
+  .attribution h3 { font-size: 12px; color: #a8a29e; }
   .foot { color: #78716c; font-size: 12px; margin-top: 32px; }
   .foot code { color: #d6d3d1; }
   .connect { display: block; margin: 24px 0 4px; background: linear-gradient(135deg, rgba(234,88,12,.16), rgba(249,115,22,.06)); border: 1px solid rgba(234,88,12,.5); border-radius: 14px; padding: 18px 20px; }
@@ -287,6 +317,7 @@ ${connectCta}
           <div class="tbbar">${tbBar}</div>
           <div class="tbgrid">${tbCells}</div>
         </div>
+        ${attribution ? renderAttribution(attribution) : ""}
       </div>
     </div>
 

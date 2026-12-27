@@ -43,7 +43,9 @@ At most once a day the CLI also asks the npm registry for the latest version num
 plain GET that sends nothing about you (see below).
 
 > Want a local report with **no** network calls? `npx whoburnedmore --local` builds an
-> HTML dashboard offline. In an interactive terminal it then offers to publish; decline
+> HTML dashboard offline, including recorded tool calls, MCP tools, skills and subagent share when available.
+> These attribution breakdowns describe local transcript evidence, not additional tokens or account-wide totals.
+> In an interactive terminal it then offers to publish; decline
 > that default-no prompt to keep everything local. Accepting signs in and uploads the
 > normal sync payload.
 
