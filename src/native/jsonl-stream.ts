@@ -35,7 +35,7 @@ export async function readJsonlStream(
     maxLineBytes?: number;
     skipOversizedLine?: (head: string) => boolean;
   },
-): Promise<{ ok: true } | { ok: false; reason: "unreadable" | "permission-denied" | "too-large" | "timed-out" }> {
+): Promise<{ ok: true } | { ok: false; reason: "unreadable" | "permission-denied" | "missing" | "too-large" | "timed-out" }> {
   const now = opts.now ?? Date.now;
   const maxLineBytes = Math.max(1, opts.maxLineBytes ?? MAX_NATIVE_FILE_BYTES);
   let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -99,6 +99,8 @@ export async function readJsonlStream(
     // transcript left by `sudo claude`); callers may skip it and keep going.
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === "EACCES" || code === "EPERM") return { ok: false, reason: "permission-denied" };
+    // Deleted after the caller listed it, e.g. a session removed mid-scan.
+    if (code === "ENOENT") return { ok: false, reason: "missing" };
     return { ok: false, reason: "unreadable" };
   } finally {
     await handle?.close().catch(() => undefined);

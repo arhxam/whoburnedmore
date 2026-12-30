@@ -598,9 +598,10 @@ export async function collectClaudeRequests(
       if (accumulationFailure) {
         return { requests: [], found: false, failureReason: accumulationFailure };
       }
-      if (!read.ok && read.reason === "permission-denied") {
-        // Denied at open, so no partial lines were consumed. Keep verifying the
-        // rest (as the usage read does) but flag the upload as incomplete.
+      if (!read.ok && (read.reason === "permission-denied" || read.reason === "missing")) {
+        // Denied at open, or deleted since the listing, so no partial lines were
+        // consumed. Keep verifying the rest (as the usage read does) but flag the
+        // upload as incomplete.
         skipped = true;
         continue;
       }

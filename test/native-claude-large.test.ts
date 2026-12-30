@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { rmSync } from "node:fs";
 import { appendFile, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,26 @@ async function corpus() {
 }
 
 describe("large Claude transcripts", () => {
+  it("keeps verifying when a transcript is deleted during the scan", async () => {
+    const { dir, project, env } = await corpus();
+    try {
+      const gone = join(project, "gone.jsonl");
+      await writeFile(join(project, "kept.jsonl"), usage("kept", 20));
+      await writeFile(gone, usage("gone", 20));
+      // The clock is first read after the listing, so this deletes a listed file.
+      const now = () => {
+        rmSync(gone, { force: true });
+        return Date.now();
+      };
+      const result = await collectClaudeRequests(env, { now });
+      expect(result.requests.map((row) => row.key)).toEqual(["kept|kept"]);
+      // A file was missed, so the upload must say it is partial.
+      expect(result).toMatchObject({ found: true, timedOut: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("selects recent requests after resolving a higher-token duplicate with an older timestamp", async () => {
     const { dir, project, env } = await corpus();
     const stamped = (id: string, output: number, timestamp: string) => {
